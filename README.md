@@ -6,25 +6,26 @@ Use it if you like it.
 
 ## What this is
 
-A circuit will be able to use other circuits as subcircuits. Each subcircuit
-is stored once, however often it is used, so a consumer can walk a circuit
-without expanding it and extract it to Qualtran, Cirq, Qiskit or another
-library. [DESIGN.md](DESIGN.md) explains the model and its uses, including
-polynomial evaluation.
+A circuit can use other circuits as subcircuits. Reusing a subcircuit
+keeps one authored body, and consumers can inspect it without expanding
+its uses. [DESIGN.md](DESIGN.md) explains the model and its uses, including
+polynomial evaluation and possible extractors to other libraries.
 
 Today the package provides the exact single-qubit Clifford+T algebra that
 labels wire segments: composition, inverses, integer powers and H/S/T
 output with the minimum T count. Operators have unique stored forms,
 including phase, for exact equality and hashing.
 
-A `Circuit` holds wires that meet at CZ vertices. A wire can start by
-preparing `|0>` and end with a measurement in the computational basis.
+A `Circuit` holds wires that meet at CZ vertices or subcircuit uses. A
+wire can start by preparing `|0>` and end with a measurement in the
+computational basis.
 
 `quantum_circuits.stream` parses, checks and expands the stream: the text
 format that gives a circuit's operational semantics.
 
-Circuits cannot use subcircuits yet, and there is no rotation synthesiser
-or arithmetic API. The older circuit prototype remains in Git history.
+The circuit API does not yet express classical feed-forward. There is no
+rotation synthesiser or arithmetic API. The older circuit prototype
+remains in Git history.
 
 The package and its tests use only the Python standard library.
 
@@ -33,7 +34,7 @@ The package and its tests use only the Python standard library.
 
 ## Current API
 
-The package exports `Clif`, `WireOp`, `op`, `Circuit`
+The package exports `Clif`, `WireOp`, `op`, `Circuit`, `Use`
 and the gate constants `I`, `X`, `Y`, `Z`, `H`, `S` and `T`.
 
 ### Exact operators on one qubit
@@ -125,21 +126,46 @@ value.
 
 ### Circuits
 
-A `Circuit` holds wires that meet at CZ vertices.
-
 A circuit stores `segments[w]`, the operators on wire `w` before, between
-and after its vertices, and `vertices`, the CZ wire pairs `(a, b)` with
-`a < b`. `prepared` and `measured` are frozensets of wire indices. Input
-port `i` belongs to the `i`-th wire in `input_wires`. Every wire ends at an
-output port, in wire order, which is classical if the wire was measured.
-`inputs` and `outputs` give the port kinds.
-
-`vertices` are stored in a fixed time order, described in
+and after its vertices. A vertex is a CZ wire pair `(a, b)` with `a < b`
+or a `Use(child, wires)`. Vertices follow the fixed order in
 [DESIGN.md](DESIGN.md#segments-and-cz-vertices).
-`to_stream(names=None)` gives the circuit as a checked stream, with wires
-named `q0`, `q1` and so on unless `names` is given. The stream retains exact
-phase. A nontrivial scalar is collected in one `PHASE k` record before END,
-where `k` is in `range(8)` and the scalar is `exp(i*pi*k/4)`.
+
+`Use(child, wires)` binds child wire `i` to caller wire `wires[i]`.
+The indices must be distinct. The child is unchanged and can be used
+again, with the same or different bindings. For example:
+
+```python
+from quantum_circuits import Circuit, H, I, Use
+
+# Child wire 0 is the control; child wire 1 is the target.
+cnot = Circuit(((I, I), (H, H)), ((0, 1),))
+# Apply that child with caller wire 1 controlling caller wire 0.
+reversed_cnot = Circuit(((I, I), (I, I)), (Use(cnot, (1, 0)),))
+assert reversed_cnot.t_count == 0
+```
+
+`prepared` and `measured` are frozensets of wire indices. Input ports
+are the wires not in `prepared`, in wire order. Every wire ends at an
+output port, in wire order, classical if measured. `inputs` and
+`outputs` give the port kinds. A use can prepare a caller's prepared
+wire at its first vertex or measure a caller's measured wire at its
+last vertex. The corresponding segment before preparation or after
+measurement must be `I`. Circuit outputs do not yet hide scratch
+wires or support classical feed-forward.
+
+`to_stream(names=None)` returns checked records, with wires named
+`q0`, `q1` and so on unless `names` is given. A definition is inline
+at its first use; later uses refer to it by digest. Each definition
+keeps its own exact phase in a `PHASE k` record before END if its
+scalar is not 1. Every use contributes that phase.
+
+`Circuit.t_count` counts the T gates of the authored decomposition,
+including every use. It visits each reachable circuit object once
+and does not expand uses. The count need not be minimal. Run
+`python3 -m examples.controlled_s` for two controlled-S implementations
+with a clean scratch wire (3 and 14 T gates) and a repeated example with
+over a trillion T gates.
 
 `quantum_circuits.circuit.lower_operator(u, qubit)` gives the stream
 records for one operator, including phase. CLIF and T records alternate,
@@ -203,6 +229,7 @@ Use Python 3.10 or later. Run these from the project root.
 
 ```sh
 python3 -m examples.basic
+python3 -m examples.controlled_s
 python3 -m unittest discover -v
 python3 tools/generate_clifford_tables.py --check
 ```
@@ -221,8 +248,11 @@ python3 -m pip install -e .
   minimal T counts against an exact matrix lower bound up to six T gates.
 - Words, phases, inverses, powers, H/S/T output, input validation, hashing
   and reduction of a long word without recursion.
-- Circuits in `tests/test_circuit.py`: the stored CZ
-  order.
+- Circuits in `tests/test_circuit.py`: the stored CZ order.
+  `tests/test_subcircuits.py` tests ordered use bindings, exact phase,
+  preparation and measurement across uses, and non-expanding T counts.
+  It checks two controlled-S decompositions against the same exact
+  clean-scratch requirement for every data basis input.
 - The lowering of every operator with at most three T gates, against
   independent exact matrices including phase, in `tests/test_lowering.py`.
 - The stream in `tests/test_stream.py`: text round trips, a digest computed
@@ -232,8 +262,9 @@ python3 -m pip install -e .
 
 The exact matrix reference shares basic scalar arithmetic with the table
 generator, but uses neither runtime tables nor reduction code. A separate
-reference uses floating-point complex matrices. These checks are bounded;
-the general guarantees rest on the theorem cited above.
+reference uses floating-point complex matrices. The matrix checks are
+bounded. The general single-qubit normal-form guarantee rests on the
+theorem cited above.
 
 ### Generated tables
 
@@ -260,9 +291,9 @@ search.
 | `quantum_circuits/stream.py` | Stream records, text, checker, digests and expansion |
 | `tools/generate_clifford_tables.py` | The exact, reproducible table generator |
 | `tests/test_clifford.py`, `tests/test_operators.py` | Tests of the algebra and the public interface |
-| `tests/test_circuit.py` | Tests of stored CZ order |
+| `tests/test_circuit.py`, `tests/test_subcircuits.py` | Tests of stored order, bindings, exact contracts and hierarchical counts |
 | `tests/test_lowering.py` | Tests of lowering operators to stream records |
 | `tests/test_stream.py` | Tests of the stream format, rules and expansion |
 | `tests/exact_reference.py`, `tests/reference.py` | The exact and the numerical reference matrices |
-| `examples/basic.py` | A runnable example of the algebra on one qubit |
+| `examples/basic.py`, `examples/controlled_s.py` | Runnable algebra, subcircuit and counting examples |
 | `DESIGN.md` | Purpose, circuit model, the stream, arithmetic use case and external-tool context |

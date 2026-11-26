@@ -1,10 +1,10 @@
-"""Circuits whose wires intersect at CZ vertices (DESIGN.md, Circuit representation).
+"""Circuits whose wires meet at CZ vertices or at subcircuit uses.
 
 Each wire is a sequence of segments. A segment runs between two of the
 wire's events, or between an event and an end of the wire, and carries the
-exact WireOp applied there. The events are CZ vertices, each joining two
-distinct wires. A wire starts at an input port or by preparing |0>, and ends
-at an output port or with a measurement in the computational basis.
+exact WireOp applied there. A wire starts at an input port or by preparing
+|0>, and ends at a quantum or classical output port. A subcircuit binds
+its wires in order to distinct wires of the caller.
 
 The stream from to_stream gives a circuit's operational semantics
 (DESIGN.md, Stream).
@@ -13,16 +13,18 @@ The stream from to_stream gives a circuit's operational semantics
 from __future__ import annotations
 
 import heapq
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 
 from .clifford import Clif
 from .operators import I, WireOp
 from .stream import (
-    CLASSICAL, QUANTUM, CliffordGate, CZGate, End, Measure, Phase, Port, Prepare,
-    Record, Start, TGate, assign_digests,
+    CLASSICAL, QUANTUM, CliffordGate, CZGate, Definition, End, Measure, Phase,
+    Port, Prepare, Record, Request, Start, TGate, _digest, _rename_operation,
+    check_stream,
 )
 
-__all__ = ['Circuit', 'lower_operator']
+__all__ = ['Circuit', 'Use', 'lower_operator']
 
 
 def _append_clifford(records: list[Record], word: str, qubit: str) -> int:
@@ -66,49 +68,64 @@ def lower_operator(operator: WireOp, qubit: str) -> tuple[Record, ...]:
 Pair = tuple[int, int]
 
 
-def _stored_order(wire_count: int, vertices: tuple[Pair, ...]) -> tuple[Pair, ...]:
-    """Put CZ vertices, given in any valid time order, into the stored order.
+@dataclass(frozen=True, slots=True)
+class Use:
+    """A subcircuit and the caller wires bound to its wires in order.
 
-    CZs on disjoint wires can be applied in either order with the same
-    result, so the stored order must not depend on the order given. The
-    stored order is built one vertex at a time. At each step, the vertices
-    that may come next are those with no unstored vertex before them on
-    either of their wires. Of these, take the one with the smallest wire
-    pair, comparing first wires and then second wires. Two vertices that
-    may come next never share a pair, because the later one waits on both
-    wires.
+    The binding lists all output wires in the child's wire order. The input
+    binding is its restriction to child wires that start at input ports.
+    The representation shows only the binding to avoid printing a shared
+    body once for every occurrence.
     """
-    events: list[list[int]] = [[] for _ in range(wire_count)]  # vertex indices
-    for index, (first, second) in enumerate(vertices):
-        events[first].append(index)
-        events[second].append(index)
-    next_event = [0] * wire_count
 
-    def can_come_next(index: int) -> bool:
-        return all(
-            next_event[wire] < len(events[wire])
-            and events[wire][next_event[wire]] == index
-            for wire in vertices[index]
-        )
+    circuit: Circuit = field(repr=False)
+    wires: tuple[int, ...]
 
-    # A heap of (pair, index), so the smallest pair is popped first.
-    candidates = [
-        (pair, index) for index, pair in enumerate(vertices) if can_come_next(index)]
-    heapq.heapify(candidates)
-    queued = {index for _, index in candidates}
+    def __post_init__(self) -> None:
+        if not isinstance(self.circuit, Circuit):
+            raise TypeError('a use needs a Circuit')
+        if type(self.wires) is not tuple or any(type(w) is not int for w in self.wires):
+            raise TypeError('a use needs a tuple of wire indices')
+        if len(self.wires) != self.circuit.wire_count:
+            raise ValueError(f'a use needs {self.circuit.wire_count} wire indices')
+        if len(set(self.wires)) != len(self.wires):
+            raise ValueError('a use must bind distinct wires')
+        if any(wire < 0 for wire in self.wires):
+            raise ValueError('a use cannot bind a negative wire index')
+
+
+Vertex = Pair | Use
+
+
+def _stored_order(wire_count: int, wire_keys: list[tuple[int, ...]]) -> tuple[int, ...]:
+    """Return vertex indices in stored order, using sorted wire sets as keys.
+
+    A vertex waits for the previous vertex on each of its wires. Taking a
+    vertex releases one dependency on the next vertex on each of its wires.
+    Of the vertices with no dependencies left, take the smallest wire key.
+    The key orders competing vertices; it never changes a use's binding.
+    """
+    previous = [None] * wire_count
+    successors: list[list[int]] = [[] for _ in wire_keys]
+    pending = [0] * len(wire_keys)
+    for index, wires in enumerate(wire_keys):
+        for wire in wires:
+            predecessor = previous[wire]
+            if predecessor is not None:
+                successors[predecessor].append(index)
+                pending[index] += 1
+            previous[wire] = index
+
+    ready = [(wires, i) for i, wires in enumerate(wire_keys) if pending[i] == 0]
+    heapq.heapify(ready)
     order = []
-    while candidates:
-        pair, index = heapq.heappop(candidates)
-        order.append(pair)
-        for wire in pair:
-            next_event[wire] += 1
-        # Storing a vertex can only free the next vertex on each of its wires.
-        for wire in pair:
-            if next_event[wire] < len(events[wire]):
-                candidate = events[wire][next_event[wire]]
-                if candidate not in queued and can_come_next(candidate):
-                    heapq.heappush(candidates, (vertices[candidate], candidate))
-                    queued.add(candidate)
+    while ready:
+        _, index = heapq.heappop(ready)
+        order.append(index)
+        for successor in successors[index]:
+            pending[successor] -= 1
+            if pending[successor] == 0:
+                heapq.heappush(ready, (wire_keys[successor], successor))
     return tuple(order)
 
 
@@ -122,19 +139,22 @@ def _check_wire_set(value: object, wire_count: int, role: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class Circuit:
-    """A circuit of wires that meet at CZ vertices.
+    """A circuit of wires that meet at CZ vertices and subcircuit uses.
 
     segments[w] lists wire w's operators in execution order; it has one
-    more entry than the number of vertices on wire w. vertices lists the
-    CZ vertices as wire pairs (a, b) with a < b, in stored order (see
+    more entry than the number of vertices on wire w. vertices lists CZ
+    wire pairs (a, b) with a < b or Use values, in stored order (see
     _stored_order and DESIGN.md).
     Wires in prepared start by preparing |0>; the others start at input
     ports, in wire order. Wires in measured end with a measurement; every
     wire ends at an output port, quantum or classical, in wire order.
+    A use can prepare or measure a wire on the caller's boundary. The
+    caller marks that wire accordingly and gives it an identity segment
+    before that preparation or after that measurement.
     """
 
     segments: tuple[tuple[WireOp, ...], ...]
-    vertices: tuple[tuple[int, int], ...] = ()
+    vertices: tuple[Vertex, ...] = ()
     prepared: frozenset[int] = frozenset()
     measured: frozenset[int] = frozenset()
 
@@ -148,29 +168,60 @@ class Circuit:
                 if not isinstance(segment, WireOp):
                     raise TypeError('each segment must be a WireOp')
         wire_count = len(self.segments)
+        _check_wire_set(self.prepared, wire_count, 'prepared')
+        _check_wire_set(self.measured, wire_count, 'measured')
         if type(self.vertices) is not tuple:
-            raise TypeError('vertices must be a tuple of wire pairs')
+            raise TypeError('vertices must be a tuple of CZ wire pairs or Use values')
+
         events_per_wire = [0] * wire_count
+        wire_keys = []
+        measured_by_use: set[int] = set()
         for vertex in self.vertices:
-            if (type(vertex) is not tuple or len(vertex) != 2
-                    or not all(type(wire) is int for wire in vertex)):
-                raise TypeError('each vertex must be a pair of wire indices')
-            first, second = vertex
-            if not 0 <= first < second < wire_count:
-                raise ValueError(
-                    f'vertex {vertex} must join two wires a < b of the {wire_count}')
-            events_per_wire[first] += 1
-            events_per_wire[second] += 1
+            if isinstance(vertex, Use):
+                wires = vertex.wires
+                if any(wire >= wire_count for wire in wires):
+                    raise ValueError(f'use binds a wire outside the {wire_count} caller wires')
+            else:
+                if (type(vertex) is not tuple or len(vertex) != 2
+                        or not all(type(wire) is int for wire in vertex)):
+                    raise TypeError('each vertex must be a CZ wire pair or a Use')
+                first, second = vertex
+                if not 0 <= first < second < wire_count:
+                    raise ValueError(
+                        f'vertex {vertex} must join two wires a < b of the {wire_count}')
+                wires = vertex
+            for wire in wires:
+                if wire in measured_by_use:
+                    raise ValueError(f'wire {wire} cannot be used after a subcircuit measures it')
+            if isinstance(vertex, Use):
+                for child_wire in vertex.circuit.prepared:
+                    wire = wires[child_wire]
+                    if wire not in self.prepared or events_per_wire[wire] != 0:
+                        raise ValueError(
+                            f'a subcircuit can only prepare unused prepared wire {wire}')
+                    if not self.segments[wire][0].is_identity:
+                        raise ValueError(
+                            f'wire {wire} needs an identity segment before preparation')
+                for child_wire in vertex.circuit.measured:
+                    wire = wires[child_wire]
+                    if wire not in self.measured:
+                        raise ValueError(
+                            f'wire {wire} must be measured if a subcircuit measures it')
+                    if not self.segments[wire][-1].is_identity:
+                        raise ValueError(
+                            f'wire {wire} needs an identity segment after measurement')
+                    measured_by_use.add(wire)
+            for wire in wires:
+                events_per_wire[wire] += 1
+            wire_keys.append(tuple(sorted(wires)))
+
         for wire, count in enumerate(events_per_wire):
             if len(self.segments[wire]) != count + 1:
                 raise ValueError(
                     f'wire {wire} meets {count} vertices, so it needs {count + 1} '
                     f'segments, not {len(self.segments[wire])}')
-        if _stored_order(wire_count, self.vertices) != self.vertices:
-            raise ValueError(
-                'vertices are not in stored order')
-        _check_wire_set(self.prepared, wire_count, 'prepared')
-        _check_wire_set(self.measured, wire_count, 'measured')
+        if _stored_order(wire_count, wire_keys) != tuple(range(len(self.vertices))):
+            raise ValueError('vertices are not in stored order')
 
     @property
     def wire_count(self) -> int:
@@ -195,54 +246,157 @@ class Circuit:
             for wire in range(self.wire_count)
         )
 
+    @property
+    def t_count(self) -> int:
+        """Count T gates in the chosen decomposition without expanding uses."""
+        counts: dict[int, int] = {}
+        for circuit in _bottom_up(self):
+            own = sum(operator.t_count for wire in circuit.segments for operator in wire)
+            calls = sum(counts[id(v.circuit)] for v in circuit.vertices if isinstance(v, Use))
+            counts[id(circuit)] = own + calls
+        return counts[id(self)]
+
     def to_stream(self, names: tuple[str, ...] | None = None) -> tuple[Record, ...]:
-        """This circuit as a checked stream: one root definition.
+        """This circuit as a checked stream, with one body per definition.
 
         names gives each wire's stream name; the default is q0, q1, and so
-        on. Names do not enter the digest. Exact phase is retained in a
-        PHASE record before END when the total scalar is nontrivial.
-
-        Records follow the stored vertex order. For each vertex, the
-        segments that end there come first, its lower wire's then its upper
-        wire's, then the CZ. The final segments follow in wire order, each
-        with its measurement. A prepared wire's PREP precedes its first
-        segment.
+        on. Names do not enter the digest. Each definition retains its own
+        exact phase; every use contributes that phase.
         """
         if names is None:
             names = tuple(f'q{wire}' for wire in range(self.wire_count))
         if (type(names) is not tuple or len(names) != self.wire_count
+                or any(type(name) is not str for name in names)
                 or len(set(names)) != self.wire_count):
             raise ValueError('names must be a tuple of distinct names, one per wire')
-        records: list[Record] = [
-            Start('root', tuple(
-                Port(QUANTUM, names[wire]) for wire in self.input_wires))
-        ]
-        segments_emitted = [0] * self.wire_count
-        phase = 0
 
-        def emit_next_segment(wire: int) -> None:
-            nonlocal phase
-            if segments_emitted[wire] == 0 and wire in self.prepared:
-                records.append(Prepare(names[wire]))
-            segment = self.segments[wire][segments_emitted[wire]]
-            for record in lower_operator(segment, names[wire]):
-                if isinstance(record, Phase):
-                    phase += record.exponent
+        definitions: dict[int, Definition] = {}
+        for circuit in _bottom_up(self):
+            definitions[id(circuit)] = _definition(circuit, definitions)
+        root = definitions[id(self)]
+        by_digest = {definition.digest: definition for definition in definitions.values()}
+        records = tuple(_stream_records(root, names, by_digest))
+        check_stream(records)
+        return records
+
+
+def _bottom_up(root: Circuit) -> Iterator[Circuit]:
+    """Visit each authored object once, after visiting the circuits it uses.
+
+    Using object identities avoids recursively hashing or comparing every
+    occurrence of a shared circuit. Stream identity is determined separately
+    from each body's digest.
+    """
+    seen = {id(root)}
+    stack = [(root, iter(root.vertices))]
+    while stack:
+        circuit, vertices = stack[-1]
+        for vertex in vertices:
+            if isinstance(vertex, Use) and id(vertex.circuit) not in seen:
+                child = vertex.circuit
+                seen.add(id(child))
+                stack.append((child, iter(child.vertices)))
+                break
+        else:
+            stack.pop()
+            yield circuit
+
+
+def _definition(circuit: Circuit, children: dict[int, Definition]) -> Definition:
+    """Lower one body with canonical local names and requests for its uses."""
+    names = {wire: str(i) for i, wire in enumerate(circuit.input_wires)}
+    inputs = tuple(Port(QUANTUM, name) for name in names.values())
+    body: list[Record] = []
+    next_segment = [0] * circuit.wire_count
+    measured_by_use: set[int] = set()
+    phase = 0
+
+    def introduce(wire: int) -> None:
+        names[wire] = str(len(names))
+
+    def emit_segment(wire: int) -> None:
+        nonlocal phase
+        if wire not in names:
+            introduce(wire)
+            body.append(Prepare(names[wire]))
+        segment = circuit.segments[wire][next_segment[wire]]
+        for record in lower_operator(segment, names[wire]):
+            if isinstance(record, Phase):
+                phase += record.exponent
+            else:
+                body.append(record)
+        next_segment[wire] += 1
+
+    for vertex in circuit.vertices:
+        if isinstance(vertex, Use):
+            child = vertex.circuit
+            # Segments precede the use in caller wire order. The binding has
+            # its own order, which determines argument roles.
+            for child_wire, wire in sorted(enumerate(vertex.wires), key=lambda pair: pair[1]):
+                if child_wire in child.prepared:
+                    next_segment[wire] += 1  # placeholder I before the qubit exists
                 else:
-                    records.append(record)
-            segments_emitted[wire] += 1
+                    emit_segment(wire)
+            arguments = tuple(Port(QUANTUM, names[vertex.wires[i]]) for i in child.input_wires)
+            results = []
+            # The checker introduces new names in output-list order.
+            for child_wire, (wire, kind) in enumerate(zip(vertex.wires, child.outputs)):
+                if child_wire in child.prepared:
+                    introduce(wire)
+                if kind == CLASSICAL:
+                    measured_by_use.add(wire)
+                results.append(Port(kind, names[wire]))
+            body.append(Request(children[id(child)].digest, arguments, tuple(results)))
+        else:
+            first, second = vertex
+            emit_segment(first)
+            emit_segment(second)
+            body.append(CZGate(names[first], names[second]))
+    for wire in range(circuit.wire_count):
+        if wire not in measured_by_use:
+            emit_segment(wire)
+            if wire in circuit.measured:
+                body.append(Measure(names[wire]))
+    outputs = tuple(Port(kind, names[wire]) for wire, kind in enumerate(circuit.outputs))
+    if phase % 8:
+        body.append(Phase(phase % 8))
+    return Definition(_digest(inputs, body, outputs), inputs, tuple(body), outputs)
 
-        for first, second in self.vertices:
-            emit_next_segment(first)
-            emit_next_segment(second)
-            records.append(CZGate(names[first], names[second]))
-        for wire in range(self.wire_count):
-            emit_next_segment(wire)
-            if wire in self.measured:
-                records.append(Measure(names[wire]))
-        output_ports = tuple(
-            Port(kind, names[wire]) for wire, kind in enumerate(self.outputs))
-        if phase % 8:
-            records.append(Phase(phase % 8))
-        records.append(End('root', output_ports))
-        return assign_digests(records)
+
+def _stream_records(root: Definition, names: tuple[str, ...],
+                    definitions: dict[str, Definition]) -> Iterator[Record]:
+    """Emit a definition inline at its first use and thereafter by digest.
+
+    All Circuit wires appear at its output boundary. The caller's ordered
+    output binding therefore names every wire inside the first-use block,
+    including the inputs which continue through it.
+    """
+    def ports_in_caller(ports: tuple[Port, ...], binding: dict[str, str]) -> tuple[Port, ...]:
+        return tuple(Port(port.kind, binding[port.name]) for port in ports)
+
+    def bind_outputs(definition: Definition, outputs: tuple[str, ...]) -> dict[str, str]:
+        return {port.name: name for port, name in zip(definition.outputs, outputs)}
+
+    emitted: set[str] = set()
+    binding = bind_outputs(root, names)
+    yield Start(root.digest, ports_in_caller(root.inputs, binding))
+    stack = [(root, binding, iter(root.body))]
+    while stack:
+        current, binding, body = stack[-1]
+        record = next(body, None)
+        if record is None:
+            yield End(current.digest, ports_in_caller(current.outputs, binding))
+            emitted.add(current.digest)
+            stack.pop()
+        elif isinstance(record, Request):
+            arguments = ports_in_caller(record.inputs, binding)
+            results = ports_in_caller(record.outputs, binding)
+            if record.label in emitted:
+                yield Request(record.label, arguments, results)
+            else:
+                child = definitions[record.label]
+                child_binding = bind_outputs(child, tuple(port.name for port in results))
+                yield Start(record.label, arguments)
+                stack.append((child, child_binding, iter(child.body)))
+        else:
+            yield _rename_operation(record, binding.__getitem__)

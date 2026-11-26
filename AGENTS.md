@@ -25,17 +25,16 @@ backend requirements do not determine this library's mathematical model.
 
 ## Current state and next work
 
-Exact single-qubit Clifford+T algebra, circuits of wires that intersect at
-CZ, and the stream module exist. The package exports `Clif`, `WireOp`,
-`op`, `I`, `X`, `Y`, `Z`, `H`, `S`, `T` and `Circuit`;
+Exact single-qubit Clifford+T algebra, CZ circuits with subcircuit uses,
+and the stream module exist. The package exports `Clif`, `WireOp`,
+`op`, `I`, `X`, `Y`, `Z`, `H`, `S`, `T`, `Circuit` and `Use`;
 `quantum_circuits.circuit` and `quantum_circuits.stream` have their own
-exports. Subcircuits, classical data, rotation synthesis and arithmetic
-constructors are planned. The circuit types abstract over the stream
-language; DESIGN.md lists what they cannot yet express.
+exports. Classical data, rotation synthesis and arithmetic constructors
+are planned. The circuit types abstract over the stream language;
+DESIGN.md lists what they cannot yet express.
 
-Next let circuits use subcircuits, each use binding a subcircuit's ports to
-wires. The old graph and arithmetic recipes in Git history are references,
-not requirements for the new model.
+The old graph and arithmetic recipes in Git history are references, not
+requirements for the new model.
 
 ## Working rules
 

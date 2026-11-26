@@ -27,9 +27,9 @@ The scope has three parts:
   polynomial evaluations on quantum registers. Python builds the circuit;
   the quantum computer performs the arithmetic.
 
-Exact single-qubit Clifford+T algebra, circuits of wires that intersect at
-CZ, with preparation and measurement, and the stream are implemented today;
-see [README.md](README.md). Subcircuits, classical data and the
+Exact single-qubit Clifford+T algebra, circuits with CZ and subcircuit
+uses, boundary preparation and measurement, and the stream are implemented
+today; see [README.md](README.md). Classical data operations and the
 constructors below are planned.
 
 [Arithmetic example](#arithmetic-example) · [Circuit representation](#circuit-representation) ·
@@ -75,13 +75,13 @@ distinct qubits, and single-qubit preparation and measurement in the
 computational basis. Physical placement, routing and scheduling belong to
 external consumers.
 
-The library stores a circuit as wires that meet in pairs at CZ. Lowering
-turns this stored form into the [stream](#stream)'s sequence of
-operations.
+The library stores a circuit as wires that meet at CZ vertices and
+[subcircuit uses](#subcircuits). Lowering turns this stored form into
+the [stream](#stream)'s sequence of operations.
 
 ### Segments and CZ vertices
 
-A segment is a stretch of wire between two CZ vertices, or between a vertex
+A segment is a stretch of wire between two vertices, or between a vertex
 and an end of the wire. Each segment carries a `WireOp`: the exact product
 of its Clifford+T gates. Combining consecutive one-qubit operations uses
 the existing algebra. In the stream, a segment lowers to CLIF and T records
@@ -90,7 +90,7 @@ The scalar factors of those Clifford runs are retained as PHASE records.
 Lowering a unitary circuit therefore preserves its exact matrix, including
 global phase.
 
-Wires meet only at CZ, which acts on two distinct wires:
+The elementary intersection is CZ, which acts on two distinct wires:
 
 ```text
 CZ |a,b> = (-1)**(a*b) |a,b>
@@ -100,22 +100,21 @@ CZ is symmetric in its arguments. Larger operations have bodies built from
 CZ and one-qubit processing. An operation's definition is independent of
 its chosen body, as the CCZ example below shows.
 
-In the stored form, each CZ is a vertex where two wires meet. A one-wire
-circuit with no CZ has a single segment.
+In the stored form, each CZ is a vertex where two wires meet. A wire
+with no vertex has a single segment.
 
-`Circuit` stores each wire's segments in order and each CZ as the pair of
-wires it joins. CZs on disjoint wires can be applied in either order with
-the same result, so the stored order of CZs must not depend on the order
-of construction. `Circuit` fixes the order one CZ at a time. At each step,
-the CZs that may come next are those with no unstored CZ before them on
-either of their wires. Of these, it stores the one with the smallest wire
-pair, comparing first wires and then second wires.
+`Circuit` stores each wire's segments in order. Each vertex is a CZ
+wire pair or a `Use`. Vertices on disjoint wires can be applied in either
+order. Of the vertices with no predecessor left on any of their wires,
+the one with the lexicographically smallest sorted tuple of wire indices
+comes next. The sorting is only a key; it does not change the order of
+ports in a use.
 
 For example, CZ(2, 3) followed by CZ(0, 1) is stored as (0, 1), (2, 3). But
 CZ(1, 2) followed by CZ(0, 1) keeps its order, because on wire 1 the CZ
 (0, 1) comes after (1, 2). The stream follows the stored
-order: for each CZ, the segments that end there, then the CZ; the final
-segments and measurements come last.
+order: the segments that end at a vertex precede the CZ or use. The
+final segments and any remaining measurements come last.
 
 ### Exact composition of one-wire circuits (proposed)
 
@@ -184,9 +183,10 @@ Preparation and measurement are separate from the unitary `WireOp` algebra.
 
 ### Boundaries and validity
 
-A circuit has separate ordered input and output boundaries, with quantum
-or classical ports. Preparation and measurement allow these boundaries
-to differ in size and type.
+The stream has separate ordered input and output boundaries, with
+quantum or classical ports. Preparation and measurement allow these
+boundaries to differ in size and type. In `Circuit`, inputs are quantum
+and every wire has an output port.
 
 A circuit records event order along each wire as well as which wires meet.
 Storage order and internal names have no mathematical meaning. A circuit's
@@ -206,21 +206,35 @@ use and (x, y, z) in another. Both uses refer to the one stored subcircuit;
 the wire names belong to the uses. The stream calls a stored subcircuit a
 definition.
 
-A circuit's outputs follow its wire order. A use can reorder wires through
-its binding: the bit reversal that follows the quantum Fourier transform in
-phase estimation is one example.
+In the current API, every child wire has an output port. A `Use` binds
+all child wires in that order. The input binding keeps just those entries
+whose child wires start at input ports. A non-sorted binding can change
+argument roles, without renaming or changing the child definition.
 
-Expansion copies a subcircuit's body for each use, with fresh internal
-wires, and connects its ports through that use's binding. Two uses of one
-subcircuit never share internal wires.
+A child that prepares a wire can only bind it to a caller wire marked
+`prepared` with no earlier vertex. A child that measures a wire can only
+bind it to a caller wire marked `measured` with no later vertex. The caller
+uses an identity segment before delegated preparation or after delegated
+measurement; there is no qubit on which that segment could otherwise act.
+The owner of the boundary operation emits it once. Every result remains
+an output; hiding a scratch wire and acting on a classical outcome are not
+yet supported by `Circuit`.
 
-Subcircuits form a directed acyclic graph (DAG) in which each circuit
-points to the subcircuits it uses. It resembles a parse tree over the
-operations, with repeated subcircuits stored once. Recursion is excluded.
+Subcircuits form a directed acyclic graph (DAG). A circuit points to
+already constructed subcircuits; it does not contain copies of their gate
+lists. First-use blocks and later requests share a definition with the
+same canonical record digest. The ability to reuse one definition does
+not make the digest a test of mathematical equivalence.
 
-Tools can inspect, translate or summarise each subcircuit once. Gate
-counting can multiply a subcircuit's count by its number of uses. Explicit
-expansion remains available when a task needs elementary operations.
+`Circuit.t_count` computes each reachable authored body's subtotal once:
+the sum of its own segment T counts and the count of each use. It counts
+the chosen decomposition, without cancelling gates across its boundaries.
+The result is not a minimum for the whole circuit or a hardware estimate.
+Compact authoring saves space on repeated uses only if their structure is
+shared. A use's Python representation shows the binding; inspect
+`use.circuit` for the body. Ordinary Python equality and hashing are not
+DAG traversals. The separate stream `expand` function still materialises
+all elementary operations when explicitly called.
 
 ## Stream
 
@@ -254,9 +268,10 @@ Quantum operations:
 classical name. The gate acts only when `c` is 1.
 
 PHASE records may occur anywhere inside a definition. Their exponents add
-modulo eight. `Circuit.to_stream` collects its scalar factors into one PHASE
-record before END and omits it when the total exponent is zero. These
-factors include phases arising in the Clifford decomposition; summing the
+modulo eight. `Circuit.to_stream` collects each definition's own factors into one PHASE
+record before its END and omits it when the exponent is zero. A child's
+PHASE stays in its definition and applies at every use. These factors
+include phases arising in the Clifford decomposition; summing the
 segments' `WireOp.phase` fields alone would not recover them.
 
 Classical operations write a new name: `XOR a b -> c`, `AND a b -> c` and
@@ -484,11 +499,9 @@ independent of consumer limitations. No adapter is implemented yet.
 The remaining work on circuits closes the gaps between what
 `Circuit` can express and what the stream can:
 
-- **Subcircuits:** a circuit that uses other circuits, each use binding a
-  subcircuit's ports to the caller's wires. These lower to `START`, `END`
-  and `REQUEST`. This comes next.
-- **Classical data:** gates conditioned on measurement outcomes, `XOR`,
-  `AND` and `NOT`, `DISCARD` and `REPORT`.
+- **Classical data and boundaries:** gates conditioned on measurement
+  outcomes, `XOR`, `AND` and `NOT`, `DISCARD` and `REPORT`; circuits
+  need not expose every wire at their output.
 
 Rotation synthesis and coherent arithmetic constructors then supply the
 higher-level operations. General equivalence machinery, permutation
