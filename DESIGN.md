@@ -93,6 +93,33 @@ The six rows are evaluated twice. At seven T gates per Toffoli, that is
 `2 * 6 * (12 + 22) * 7 = 2856` T gates for this decomposition. No
 optimality or physical runtime is implied.
 
+**Alternative: truncate each row before addition.** In the method of
+[Häner, Roetteler and Svore, Appendix A](https://arxiv.org/pdf/1805.12445#page=6),
+one avoids the full product register. For unsigned width `n` and `f`
+fractional bits, let `X`, `Y` and `Z` be the input bit strings interpreted
+as integers, and `X[i]` be bit `i` of `X`. The update is:
+
+```text
+Z <- (Z + sum(X[i] * floor(Y * 2**i / 2**f) for i in range(n))) mod 2**n
+```
+
+For a right shift, the circuit loads only the surviving bits of `Y`
+into a zero work register. The addition still has to propagate carry
+through all of `Z`. For a left shift, the unchanged low bits of `Z`
+need not participate. Each controlled copy is undone after its addition,
+so one work register and one carry bit suffice. The circuit chooses a
+Cuccaro adder and retains the calls to those adders and controlled copies.
+The paper's resource estimates use different adders.
+
+Where the fixed-point result does not overflow, each right shift loses at
+most one unit in the last place. The errors of several rows can add up,
+unlike rounding a full product once. In the six-bit example at
+`x = 7/32, y = 39/32`, the pre-truncated circuit returns `39/32`, whereas
+rounding the full product returns `41/32`. The exact result is `1297/1024`.
+The full-domain error and count comparison is in [README.md](README.md#fixed-point-arithmetic).
+This implements one unsigned operation at a supplied precision; it
+does not choose working precisions or implement a Horner chain.
+
 ## Circuit representation
 
 The primitive operations are single-qubit Clifford gates, T, CZ on two

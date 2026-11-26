@@ -1,4 +1,4 @@
-"""Cuccaro addition and one fixed-point Horner step, as circuits of subcircuits."""
+"""Cuccaro addition and fixed-point arithmetic, as circuits of subcircuits."""
 
 from dataclasses import replace
 
@@ -6,7 +6,7 @@ from .circuit import Circuit, Use, _stored_order
 from .operators import I
 from .reversible import CNOT, NOT, TOFFOLI
 
-__all__ = ['cuccaro_adder', 'horner_step']
+__all__ = ['cuccaro_adder', 'horner_step', 'hrs_horner_step', 'hrs_multiply_add']
 
 
 def _compose(wire_count: int, *calls: Use) -> Circuit:
@@ -48,6 +48,16 @@ def cuccaro_adder(width: int) -> Circuit:
                     *(Use(_UMA, bits) for bits in reversed(triples)))
 
 
+def _masked_copy(width: int) -> Circuit:
+    """XOR a row into scratch, controlled by one bit.
+
+    Wires: control, row bits, then the scratch bits for those row bits.
+    """
+    return _compose(1 + 2 * width, *(
+        Use(TOFFOLI, (0, 1 + j, 1 + width + j)) for j in range(width)
+    ))
+
+
 def _multiply_add() -> Circuit:
     """Add the product of two six-bit inputs into a twelve-bit accumulator.
 
@@ -61,7 +71,7 @@ def _multiply_add() -> Circuit:
     row = tuple(range(24, 36))
     carry = 36
     # Local row circuit: the x bit, six y bits, six destination bits.
-    mask = _compose(13, *(Use(TOFFOLI, (0, 1 + j, 7 + j)) for j in range(6)))
+    mask = _masked_copy(6)
     add = Use(cuccaro_adder(12), row + accumulator + (carry,))
     calls = []
     for i, bit in enumerate(x):
@@ -97,4 +107,75 @@ def horner_step() -> Circuit:
     body = _compose(43, *offset, multiply, *copy, *complement, multiply,
                     *complement, *offset)
     scratch = frozenset(product + row + (carry,))
+    return replace(body, prepared=scratch, measured=scratch, discarded=scratch)
+
+
+def hrs_multiply_add(width: int, fractional_bits: int) -> Circuit:
+    """Add an unsigned pre-truncated fixed-point product into z.
+
+    Wires are x, y, z, one row register (all of length width), then one
+    carry bit. Each register starts with the least significant bit. The
+    row and carry must start at zero and are returned to zero.
+
+    For bit i of the encoded integer X, add (Y * 2**i) // 2**fractional_bits
+    to Z if that bit is one. Each row loses its low bits before addition.
+    The encoded result wraps modulo 2**width. Based on Häner, Roetteler
+    and Svore, arXiv:1805.12445, Appendix A, using Cuccaro adders.
+    """
+    if type(width) is not int or type(fractional_bits) is not int:
+        raise TypeError('width and fractional_bits must be integers')
+    if width < 1 or not 0 <= fractional_bits <= width:
+        raise ValueError('width must be positive and fractional_bits in [0, width]')
+
+    x = tuple(range(width))
+    y = tuple(range(width, 2 * width))
+    z = tuple(range(2 * width, 3 * width))
+    row = tuple(range(3 * width, 4 * width))
+    carry = 4 * width
+
+    calls = []
+    adders: dict[int, Circuit] = {}
+    masks: dict[int, Circuit] = {}
+    for i, control in enumerate(x):
+        shift = i - fractional_bits
+        if shift < 0:
+            # Discard low bits before adding. A carry from this row can
+            # still propagate into any higher bit of the accumulator.
+            kept = y[-shift:]
+            target = z
+        else:
+            # The high bits shifted past the register would wrap away.
+            kept = y[:width - shift]
+            target = z[shift:]
+        if not kept:
+            continue
+
+        row_width, add_width = len(kept), len(target)
+        if row_width not in masks:
+            masks[row_width] = _masked_copy(row_width)
+        if add_width not in adders:
+            adders[add_width] = cuccaro_adder(add_width)
+        write_row = Use(masks[row_width], (control,) + kept + row[:row_width])
+        add_row = Use(adders[add_width], row[:add_width] + target + (carry,))
+        calls.extend((write_row, add_row, write_row))
+
+    return _compose(4 * width + 1, *calls)
+
+
+def hrs_horner_step() -> Circuit:
+    """Compute 1 + x*y with the HRS row truncation, on the six-bit example.
+
+    x, y, z have five fractional bits, least significant bit first. With
+    z initially zero, the output is 1 plus the sum of truncated rows.
+    On 0 <= x <= 1/4 and 1 <= y <= 5/4 the maximum error is 49/1024.
+    The seven work qubits are prepared, restored to zero, and discarded.
+    """
+    width, fractional_bits = 6, 5
+    multiply_add = hrs_multiply_add(width, fractional_bits)
+    scratch = frozenset(range(3 * width, multiply_add.wire_count))
+    # In this format one is the high bit. Flipping that bit adds one
+    # modulo two, irrespective of the previous contents of z.
+    add_one = Use(NOT, (2 * width + fractional_bits,))
+    body = _compose(multiply_add.wire_count,
+                    Use(multiply_add, tuple(range(multiply_add.wire_count))), add_one)
     return replace(body, prepared=scratch, measured=scratch, discarded=scratch)

@@ -23,8 +23,8 @@ computational basis.
 `quantum_circuits.stream` parses, checks and expands the stream: the text
 format that gives a circuit's operational semantics.
 
-The arithmetic module builds a Cuccaro adder and a six-bit fixed-point
-Horner step. The circuit API does not yet express classical feed-forward
+The arithmetic module builds a Cuccaro adder and two versions of a
+six-bit fixed-point Horner step. The circuit API does not yet express classical feed-forward
 or synthesise rotations. The older circuit prototype
 remains in Git history.
 
@@ -233,8 +233,31 @@ assert step.t_count == 2856
 ```
 
 The circuit restores all 25 work qubits to zero before measuring them
-and discarding the outcomes. The [arithmetic example in DESIGN.md](DESIGN.md#arithmetic-example)
-explains the rounding and the count.
+and discarding the outcomes.
+
+`hrs_horner_step()` uses the same input and output registers. It follows
+[Häner, Roetteler and Svore, Appendix A](https://arxiv.org/pdf/1805.12445#page=6):
+truncate each shifted row before adding it to the output, rather than
+holding the full product. The circuit needs only seven work qubits, but it
+can lose precision at every addition.
+
+| Decomposition | Logical T gates | Work qubits | Largest absolute error on the promised domain |
+| --- | ---: | ---: | ---: |
+| Full product, then round | 2,856 | 25 | 1/64 |
+| Truncate each row first | 714 | 7 | 49/1024 |
+
+The second circuit is cheaper but does not meet the first circuit’s 1/64
+bound. The table gives counts for these Cuccaro-based implementations, not
+the original paper's Toffoli estimates. Use `python3 -m examples.hrs_horner`
+to build and count both.
+
+For other unsigned formats, `hrs_multiply_add(width, fractional_bits)`
+adds this pre-truncated product into an existing accumulator. The wire
+order is `x, y, z, work, carry`. Each register has `width` qubits and the
+last carry bit is separate. The caller supplies zero work and carry
+and gets them back as zero. The result wraps at the given width.
+See [the arithmetic example](DESIGN.md#arithmetic-example) for the exact
+encoded operation.
 
 ### The stream
 
@@ -293,6 +316,7 @@ Use Python 3.10 or later. Run these from the project root.
 ```sh
 python3 -m examples.basic
 python3 -m examples.controlled_s
+python3 -m examples.hrs_horner
 python3 -m unittest discover -v
 python3 tools/generate_clifford_tables.py --check
 ```
@@ -319,7 +343,9 @@ python3 -m pip install -e .
 - All 81 promised Horner input pairs against an independent nearest-point
   calculation, including all work bits before measurement. The test verifies
   each elementary bit flip by its exact matrix (including phase), then follows
-  their actual wiring. It also checks modular addition for widths 1 to 4.
+  their actual wiring. It also checks modular addition and pre-truncated
+  multiply-add for widths 1 to 4, as well as the cheaper Horner step’s
+  worst-case error and restoration of workspace.
 - The lowering of every operator with at most three T gates, against
   independent exact matrices including phase, in `tests/test_lowering.py`.
 - The stream in `tests/test_stream.py`: text round trips, a digest computed
@@ -355,7 +381,7 @@ search.
 | `quantum_circuits/operators.py` | Exact Clifford+T values, their reduction, and their output as gates |
 | `quantum_circuits/_clifford_tables.py` | The generated finite tables |
 | `quantum_circuits/circuit.py` | Circuits of intersecting wires and their lowering to the stream |
-| `quantum_circuits/arithmetic.py`, `reversible.py` | Cuccaro addition, the six-bit Horner step and their reversible gates |
+| `quantum_circuits/arithmetic.py`, `reversible.py` | Cuccaro addition, fixed-point Horner steps and their reversible gates |
 | `quantum_circuits/stream.py` | Stream records, text, checker, digests and expansion |
 | `tools/generate_clifford_tables.py` | The exact, reproducible table generator |
 | `tests/test_clifford.py`, `tests/test_operators.py` | Tests of the algebra and the public interface |

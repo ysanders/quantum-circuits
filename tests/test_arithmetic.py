@@ -4,7 +4,9 @@ import unittest
 from dataclasses import replace
 from fractions import Fraction
 
-from quantum_circuits.arithmetic import cuccaro_adder, horner_step
+from quantum_circuits.arithmetic import (
+    cuccaro_adder, horner_step, hrs_horner_step, hrs_multiply_add,
+)
 from quantum_circuits.reversible import CNOT, NOT, TOFFOLI
 from quantum_circuits.stream import Discard, Measure, Prepare, Request, TGate, check_stream, expand
 from tests import exact_reference as exact
@@ -98,6 +100,70 @@ class ArithmeticTests(unittest.TestCase):
         self.assertEqual(worst_error, Fraction(1, 64))
         # Every accepted basis input has amplitude +1 and leaves the same
         # all-zero scratch. Linearity extends the map to their superpositions.
+
+    def test_hrs_multiply_add_for_all_small_formats(self):
+        for width in range(1, 5):
+            modulus = 1 << width
+            for fractional_bits in range(width + 1):
+                gates = bit_flips(hrs_multiply_add(width, fractional_bits))
+                scale = 1 << fractional_bits
+                for x in range(modulus):
+                    for y in range(modulus):
+                        # Work in decoded arithmetic: truncate each partial
+                        # product separately to the grid of the accumulator.
+                        terms = (Fraction(y, scale) * Fraction(1 << i, scale)
+                                 for i in range(width) if x & (1 << i))
+                        encoded_product = sum(int(term * scale) for term in terms)
+                        for z in (0, 1, modulus - 1):
+                            inputs = x | (y << width) | (z << (2 * width))
+                            result = (z + encoded_product) % modulus
+                            expected = x | (y << width) | (result << (2 * width))
+                            self.assertEqual(apply_flips(gates, inputs), expected,
+                                             (width, fractional_bits, x, y, z))
+
+    def test_invalid_hrs_format(self):
+        for arguments in ((True, 0), (2, 1.5)):
+            with self.assertRaises(TypeError):
+                hrs_multiply_add(*arguments)
+        for arguments in ((0, 0), (2, 3), (2, -1)):
+            with self.assertRaises(ValueError):
+                hrs_multiply_add(*arguments)
+
+    def test_hrs_horner_error_clean_workspace_and_t_count(self):
+        step = hrs_horner_step()
+        scratch = frozenset(range(18, 25))
+        self.assertEqual(step.input_wires, tuple(range(18)))
+        self.assertEqual(step.output_wires, tuple(range(18)))
+        self.assertEqual(step.prepared, scratch)
+        self.assertEqual(step.measured, scratch)
+        self.assertEqual(step.discarded, scratch)
+        before_measurement = replace(step, prepared=frozenset(), measured=frozenset(),
+                                     discarded=frozenset())
+        gates = bit_flips(before_measurement)
+        worst = Fraction(0)
+        for x in range(9):
+            for y in range(32, 41):
+                initial = x | (y << 6)
+                after = apply_flips(gates, initial)
+                self.assertEqual(after % (1 << 12), initial)
+                self.assertEqual(after >> 18, 0)
+                result = Fraction(after >> 12, 32)
+                exact = 1 + Fraction(x * y, 32**2)
+                self.assertLessEqual(result, exact)
+                worst = max(worst, exact - result)
+        self.assertEqual(worst, Fraction(49, 1024))
+        # At x=7/32, y=39/32, the low bits lost in the three rows would
+        # add up to more than one output unit. Full-product rounding
+        # gives 41/32, whereas truncating first gives 39/32.
+        result = apply_flips(gates, 7 | (39 << 6)) >> 12
+        self.assertEqual(result, 39)
+
+        program = check_stream(step.to_stream())
+        flat = expand(program)
+        self.assertEqual(len(flat.outputs), 18)
+        self.assertEqual(sum(isinstance(r, Discard) for r in flat.operations), 7)
+        self.assertEqual(sum(isinstance(r, TGate) for r in flat.operations), step.t_count)
+        self.assertEqual(step.t_count, 7 * (2 * sum(range(1, 7)) + 6 * (2 * 5)))
 
     def test_public_horner_boundary_and_t_count(self):
         step = horner_step()

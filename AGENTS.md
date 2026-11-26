@@ -29,9 +29,9 @@ Exact single-qubit Clifford+T algebra, CZ circuits with subcircuit uses,
 and the stream module exist. The package exports `Clif`, `WireOp`,
 `op`, `I`, `X`, `Y`, `Z`, `H`, `S`, `T`, `Circuit` and `Use`;
 `quantum_circuits.circuit` and `quantum_circuits.stream` have their own
-exports. `quantum_circuits.arithmetic` implements Cuccaro addition and one
-six-bit fixed-point Horner step. General polynomial evaluation, classical
-feed-forward and rotation synthesis are planned. The circuit types abstract
+exports. `quantum_circuits.arithmetic` implements Cuccaro addition and two
+six-bit fixed-point Horner implementations. General polynomial evaluation,
+classical feed-forward and rotation synthesis are planned. The circuit types abstract
 over the stream language; DESIGN.md lists what they cannot yet express.
 
 The old graph and arithmetic recipes in Git history are references, not
