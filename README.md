@@ -145,17 +145,37 @@ reversed_cnot = Circuit(((I, I), (I, I)), (Use(cnot, (1, 0)),))
 assert reversed_cnot.t_count == 0
 ```
 
+`Circuit(..., output_order=(...))` specifies which wire each output port
+returns, in port order. The order must list every wire exactly once.
+It does not move states, change input order or add gates. This expresses
+the bit reversal at the end of a QFT when only the order of the returned
+wires matters.
+
+```python
+from quantum_circuits import Circuit, I, T, Use
+
+child = Circuit(((T,), (I,)), output_order=(1, 0))
+call = Use(child, (3, 1))
+assert call.output_wires == (1, 3)       # the child applies T to wire 3
+assert call.output_wires[::-1] == (3, 1)  # use another order in the caller
+```
+
+The child declares its own output order. A caller can use the returned
+wire indices in either order without defining another child. That does
+not change the child's declared interface.
+
 `prepared` and `measured` are frozensets of wire indices. Input ports
 are the wires not in `prepared`, in wire order. Every wire ends at an
-output port, in wire order, classical if measured. `inputs` and
-`outputs` give the port kinds. A use can prepare a caller's prepared
+output port in the chosen order, classical if measured. `input_wires`
+and `output_wires` give the indices; `inputs` and `outputs` give the
+port kinds. A use can prepare a caller's prepared
 wire at its first vertex or measure a caller's measured wire at its
 last vertex. The corresponding segment before preparation or after
 measurement must be `I`. Circuit outputs do not yet hide scratch
 wires or support classical feed-forward.
 
-`to_stream(names=None)` returns checked records, with wires named
-`q0`, `q1` and so on unless `names` is given. A definition is inline
+`to_stream(names=None)` returns checked records. The names are given in
+wire-index order and default to `q0`, `q1` and so on. A definition is inline
 at its first use; later uses refer to it by digest. Each definition
 keeps its own exact phase in a `PHASE k` record before END if its
 scalar is not 1. Every use contributes that phase.
@@ -249,7 +269,7 @@ python3 -m pip install -e .
 - Words, phases, inverses, powers, H/S/T output, input validation, hashing
   and reduction of a long word without recursion.
 - Circuits in `tests/test_circuit.py`: the stored CZ order.
-  `tests/test_subcircuits.py` tests ordered use bindings, exact phase,
+  `tests/test_subcircuits.py` tests ordered use bindings and returns, exact phase,
   preparation and measurement across uses, and non-expanding T counts.
   It checks two controlled-S decompositions against the same exact
   clean-scratch requirement for every data basis input.

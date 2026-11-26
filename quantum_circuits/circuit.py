@@ -72,8 +72,8 @@ Pair = tuple[int, int]
 class Use:
     """A subcircuit and the caller wires bound to its wires in order.
 
-    The binding lists all output wires in the child's wire order. The input
-    binding is its restriction to child wires that start at input ports.
+    The binding is indexed by child wire, not by input or output port.
+    output_wires lists the caller wires in the child's output port order.
     The representation shows only the binding to avoid printing a shared
     body once for every occurrence.
     """
@@ -92,6 +92,13 @@ class Use:
             raise ValueError('a use must bind distinct wires')
         if any(wire < 0 for wire in self.wires):
             raise ValueError('a use cannot bind a negative wire index')
+
+    @property
+    def output_wires(self) -> tuple[int, ...]:
+        """The actual caller wires returned, in the child's output order."""
+        if self.circuit.output_order is None:
+            return self.wires
+        return tuple(self.wires[wire] for wire in self.circuit.output_order)
 
 
 Vertex = Pair | Use
@@ -147,7 +154,9 @@ class Circuit:
     _stored_order and DESIGN.md).
     Wires in prepared start by preparing |0>; the others start at input
     ports, in wire order. Wires in measured end with a measurement; every
-    wire ends at an output port, quantum or classical, in wire order.
+    wire ends at an output port, quantum or classical. output_order[i]
+    is the wire returned at port i; the default is wire order. Changing
+    output_order does not change the wires on which operations act.
     A use can prepare or measure a wire on the caller's boundary. The
     caller marks that wire accordingly and gives it an identity segment
     before that preparation or after that measurement.
@@ -157,6 +166,7 @@ class Circuit:
     vertices: tuple[Vertex, ...] = ()
     prepared: frozenset[int] = frozenset()
     measured: frozenset[int] = frozenset()
+    output_order: tuple[int, ...] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.segments) is not tuple:
@@ -170,6 +180,13 @@ class Circuit:
         wire_count = len(self.segments)
         _check_wire_set(self.prepared, wire_count, 'prepared')
         _check_wire_set(self.measured, wire_count, 'measured')
+        if self.output_order is not None:
+            order = self.output_order
+            if type(order) is not tuple or any(type(wire) is not int for wire in order):
+                raise TypeError('output_order must be a tuple of wire indices')
+            if (len(order) != wire_count or len(set(order)) != wire_count
+                    or any(not 0 <= wire < wire_count for wire in order)):
+                raise ValueError('output_order must list every wire exactly once')
         if type(self.vertices) is not tuple:
             raise TypeError('vertices must be a tuple of CZ wire pairs or Use values')
 
@@ -239,11 +256,18 @@ class Circuit:
         return (QUANTUM,) * len(self.input_wires)
 
     @property
+    def output_wires(self) -> tuple[int, ...]:
+        """The wire returned at each output port, in port order."""
+        if self.output_order is None:
+            return tuple(range(self.wire_count))
+        return self.output_order
+
+    @property
     def outputs(self) -> tuple[str, ...]:
-        """Output port kinds in wire order: classical if measured, else quantum."""
+        """Output port kinds in port order: classical if measured, else quantum."""
         return tuple(
             CLASSICAL if wire in self.measured else QUANTUM
-            for wire in range(self.wire_count)
+            for wire in self.output_wires
         )
 
     @property
@@ -259,9 +283,9 @@ class Circuit:
     def to_stream(self, names: tuple[str, ...] | None = None) -> tuple[Record, ...]:
         """This circuit as a checked stream, with one body per definition.
 
-        names gives each wire's stream name; the default is q0, q1, and so
-        on. Names do not enter the digest. Each definition retains its own
-        exact phase; every use contributes that phase.
+        names gives the stream names in wire-index order; the default is
+        q0, q1, and so on. Names do not enter the digest. Each definition
+        retains its own exact phase; every use contributes that phase.
         """
         if names is None:
             names = tuple(f'q{wire}' for wire in range(self.wire_count))
@@ -275,7 +299,9 @@ class Circuit:
             definitions[id(circuit)] = _definition(circuit, definitions)
         root = definitions[id(self)]
         by_digest = {definition.digest: definition for definition in definitions.values()}
-        records = tuple(_stream_records(root, names, by_digest))
+        output_names = names if self.output_order is None else tuple(
+            names[wire] for wire in self.output_order)
+        records = tuple(_stream_records(root, output_names, by_digest))
         check_stream(records)
         return records
 
@@ -330,6 +356,7 @@ def _definition(circuit: Circuit, children: dict[int, Definition]) -> Definition
     for vertex in circuit.vertices:
         if isinstance(vertex, Use):
             child = vertex.circuit
+            child_definition = children[id(child)]
             # Segments precede the use in caller wire order. The binding has
             # its own order, which determines argument roles.
             for child_wire, wire in sorted(enumerate(vertex.wires), key=lambda pair: pair[1]):
@@ -339,14 +366,15 @@ def _definition(circuit: Circuit, children: dict[int, Definition]) -> Definition
                     emit_segment(wire)
             arguments = tuple(Port(QUANTUM, names[vertex.wires[i]]) for i in child.input_wires)
             results = []
-            # The checker introduces new names in output-list order.
-            for child_wire, (wire, kind) in enumerate(zip(vertex.wires, child.outputs)):
-                if child_wire in child.prepared:
+            # The checker introduces new names in output-list order. An
+            # unintroduced result wire is one the child has prepared.
+            for wire, port in zip(vertex.output_wires, child_definition.outputs):
+                if wire not in names:
                     introduce(wire)
-                if kind == CLASSICAL:
+                if port.kind == CLASSICAL:
                     measured_by_use.add(wire)
-                results.append(Port(kind, names[wire]))
-            body.append(Request(children[id(child)].digest, arguments, tuple(results)))
+                results.append(Port(port.kind, names[wire]))
+            body.append(Request(child_definition.digest, arguments, tuple(results)))
         else:
             first, second = vertex
             emit_segment(first)
@@ -357,13 +385,14 @@ def _definition(circuit: Circuit, children: dict[int, Definition]) -> Definition
             emit_segment(wire)
             if wire in circuit.measured:
                 body.append(Measure(names[wire]))
-    outputs = tuple(Port(kind, names[wire]) for wire, kind in enumerate(circuit.outputs))
+    outputs = tuple(Port(CLASSICAL if wire in circuit.measured else QUANTUM, names[wire])
+                    for wire in circuit.output_wires)
     if phase % 8:
         body.append(Phase(phase % 8))
     return Definition(_digest(inputs, body, outputs), inputs, tuple(body), outputs)
 
 
-def _stream_records(root: Definition, names: tuple[str, ...],
+def _stream_records(root: Definition, output_names: tuple[str, ...],
                     definitions: dict[str, Definition]) -> Iterator[Record]:
     """Emit a definition inline at its first use and thereafter by digest.
 
@@ -378,7 +407,7 @@ def _stream_records(root: Definition, names: tuple[str, ...],
         return {port.name: name for port, name in zip(definition.outputs, outputs)}
 
     emitted: set[str] = set()
-    binding = bind_outputs(root, names)
+    binding = bind_outputs(root, output_names)
     yield Start(root.digest, ports_in_caller(root.inputs, binding))
     stack = [(root, binding, iter(root.body))]
     while stack:

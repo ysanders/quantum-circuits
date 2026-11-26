@@ -186,7 +186,14 @@ Preparation and measurement are separate from the unitary `WireOp` algebra.
 The stream has separate ordered input and output boundaries, with
 quantum or classical ports. Preparation and measurement allow these
 boundaries to differ in size and type. In `Circuit`, inputs are quantum
-and every wire has an output port.
+and every wire has an output port. The default output order is wire
+order. An explicit `output_order` is a permutation of the wire indices:
+its entry at position `i` names the wire returned at output port `i`.
+Changing that order changes the ordered result, not the states on the
+wires. This is how a caller can receive a QFT result in bit-reversed
+wire order without SWAP gates. If a later operation requires those
+states on particular fixed wires, a change to the output list alone
+does not move them there.
 
 A circuit records event order along each wire as well as which wires meet.
 Storage order and internal names have no mathematical meaning. A circuit's
@@ -206,10 +213,15 @@ use and (x, y, z) in another. Both uses refer to the one stored subcircuit;
 the wire names belong to the uses. The stream calls a stored subcircuit a
 definition.
 
-In the current API, every child wire has an output port. A `Use` binds
-all child wires in that order. The input binding keeps just those entries
-whose child wires start at input ports. A non-sorted binding can change
-argument roles, without renaming or changing the child definition.
+In the current API, `Use` binds all child wires by wire index. The input
+binding keeps just those entries whose child wires start at input ports.
+The result lists the bound wires in the child's declared output order.
+For a child that takes wires `(0, 1)` and returns them as `(1, 0)`, a use
+bound to `(3, 1)` returns `(1, 3)`. The `START` or `REQUEST` inputs are
+`(3, 1)`; the `END` or `REQUEST` outputs are `(1, 3)`. The state on caller
+wire 3 remains on wire 3. A caller can use the returned wire indices in
+any order when wiring subsequent calls or its own output ports, without
+changing the child's declaration or digest.
 
 A child that prepares a wire can only bind it to a caller wire marked
 `prepared` with no earlier vertex. A child that measures a wire can only
@@ -333,7 +345,8 @@ internal names made fresh, gives a flat straight-line program. That program
 is the circuit. A condition decides whether a gate acts, never which record
 comes next. Each use contributes all of its body's PHASE records, including
 repeated uses of the same definition. On a unitary circuit, evaluating the
-flat program gives exactly the circuit's matrix, including global phase.
+flat program gives exactly the circuit's matrix, including global phase,
+with output factors in the order specified by the root's `END` list.
 
 `quantum_circuits.stream` checks these rules and computes this meaning;
 [README.md](README.md#the-stream) documents it.
