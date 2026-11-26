@@ -1,12 +1,45 @@
 """Cuccaro addition and fixed-point arithmetic, as circuits of subcircuits."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from fractions import Fraction
 
 from .circuit import Circuit, Use, _stored_order
 from .operators import I
 from .reversible import CNOT, NOT, TOFFOLI
 
-__all__ = ['cuccaro_adder', 'horner_step', 'hrs_horner_step', 'hrs_multiply_add']
+__all__ = [
+    'FixedPoint', 'cuccaro_adder', 'fixed_point_horner_step', 'horner_step',
+    'hrs_horner_step', 'hrs_multiply_add',
+]
+
+
+@dataclass(frozen=True)
+class FixedPoint:
+    """Binary format with an implicit scale of 2**(-fractional_bits).
+
+    Signed formats use two's complement. The low bit is on the first wire.
+    A scale may put every stored bit to the right of the binary point.
+    """
+
+    width: int
+    fractional_bits: int
+    signed: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.width) is not int or type(self.fractional_bits) is not int:
+            raise TypeError('width and fractional_bits must be integers')
+        if self.width < 1 or self.fractional_bits < 0:
+            raise ValueError('width must be positive and fractional_bits nonnegative')
+        if type(self.signed) is not bool:
+            raise TypeError('signed must be a boolean')
+
+    @property
+    def integer_bounds(self) -> tuple[int, int]:
+        """Return the smallest and largest decoded integers before scaling."""
+        if self.signed:
+            half = 1 << (self.width - 1)
+            return -half, half - 1
+        return 0, (1 << self.width) - 1
 
 
 def _compose(wire_count: int, *calls: Use) -> Circuit:
@@ -56,6 +89,104 @@ def _masked_copy(width: int) -> Circuit:
     return _compose(1 + 2 * width, *(
         Use(TOFFOLI, (0, 1 + j, 1 + width + j)) for j in range(width)
     ))
+
+
+
+def _bitwise_not(wires: tuple[int, ...]) -> tuple[Use, ...]:
+    return tuple(Use(NOT, (wire,)) for wire in wires)
+
+
+def _full_multiply_add(x: FixedPoint, y: FixedPoint, width: int, shift: int) -> Circuit:
+    # Wires: X, Y, accumulator, reusable row, carry. Width was chosen by
+    # the caller so that no original Y bit is truncated by a product shift.
+    x_wires = tuple(range(x.width))
+    y_wires = tuple(range(x.width, x.width + y.width))
+    first = x.width + y.width
+    accumulator = tuple(range(first, first + width))
+    row = tuple(range(first + width, first + 2 * width))
+    carry = first + 2 * width
+    mask = _masked_copy(y.width)
+
+    calls = []
+    for i, control in enumerate(x_wires):
+        target = accumulator[shift + i:]
+        write = Use(mask, (control,) + y_wires + row[:y.width])
+        # The masked sign is zero whenever the entire row is disabled.
+        extend = tuple(Use(CNOT, (row[y.width - 1], wire))
+                       for wire in row[y.width:len(target)]) if y.signed else ()
+        add = Use(cuccaro_adder(len(target)), row[:len(target)] + target + (carry,))
+        # A signed X's last bit contributes a negative row. On this
+        # suffix, NOT(ADD(NOT(A), R)) = A - R in two's complement.
+        invert = _bitwise_not(target) if x.signed and i == x.width - 1 else ()
+        calls.extend((write, *extend, *invert, add, *invert, *extend, write))
+    return _compose(carry + 1, *calls)
+
+
+def fixed_point_horner_step(
+    x: FixedPoint, y: FixedPoint, output: FixedPoint, coefficient: int | Fraction,
+) -> Circuit:
+    """Compute coefficient + x*y exactly, then round once to the output grid.
+
+    Coefficient must be an int or Fraction with a power-of-two denominator.
+    Use nearest rounding with ties toward +infinity. Every input pair in
+    the two formats must fit the output after rounding; otherwise
+    construction raises ValueError.
+
+    Wires hold x, y, z, least significant bit first within each register.
+    With z=0, return x and y unchanged and put the rounded value in z.
+    On other z the circuit XORs the same result encoding into z. Scratch
+    is prepared, restored to zero, then measured and discarded.
+    """
+    if not all(isinstance(fmt, FixedPoint) for fmt in (x, y, output)):
+        raise TypeError('x, y and output must be FixedPoint formats')
+    if type(coefficient) not in (int, Fraction):
+        raise TypeError('coefficient must be an int or Fraction, not a float')
+    c = Fraction(coefficient)
+    if c.denominator & (c.denominator - 1):
+        raise ValueError('coefficient must have a power-of-two denominator')
+
+    product_frac = x.fractional_bits + y.fractional_bits
+    coefficient_frac = c.denominator.bit_length() - 1
+    common_frac = max(product_frac, coefficient_frac)
+    shift = common_frac - product_frac
+    drop = common_frac - output.fractional_bits
+    # For drop > 0, arithmetic right shift floors even for negative
+    # values. Adding half the output unit first chooses the upper tie.
+    bias = (1 << (drop - 1)) if drop > 0 else 0
+    offset = (c.numerator << (common_frac - coefficient_frac)) + bias
+    corners = tuple((a * b) << shift for a in x.integer_bounds for b in y.integer_bounds)
+    product_lo, product_hi = min(corners), max(corners)
+    lo, hi = offset + product_lo, offset + product_hi
+    rounded = (lo >> drop, hi >> drop) if drop >= 0 else (lo << -drop, hi << -drop)
+    output_lo, output_hi = output.integer_bounds
+    if rounded[0] < output_lo or rounded[1] > output_hi:
+        raise ValueError(
+            f'rounded integer range {rounded} does not fit output {output.integer_bounds}'
+        )
+
+    # Keep the full shifted product plus sign, and enough extra bits
+    # for the coefficient and the rounding bias even at the extremes.
+    width = max(x.width + y.width + shift + 1, (~lo).bit_length() + 1, hi.bit_length() + 1)
+    first_output = x.width + y.width
+    first_work = first_output + output.width
+    accumulator = tuple(range(first_work, first_work + width))
+    row = tuple(range(first_work + width, first_work + 2 * width))
+    carry = first_work + 2 * width
+    multiply = Use(_full_multiply_add(x, y, width, shift),
+                   tuple(range(first_output)) + accumulator + row + (carry,))
+    initialise = _bitwise_not(tuple(wire for i, wire in enumerate(accumulator)
+                                    if (offset >> i) & 1))
+    # Widen finer outputs with low zeros and sign extension on the high
+    # end. Allowing high sign copies also covers an unusually wide z.
+    copy = tuple(Use(CNOT, (accumulator[min(i + drop, width - 1)], first_output + i))
+                 for i in range(output.width) if i + drop >= 0)
+    # Conjugate the same multiply-add body by bitwise complement to
+    # subtract the product. After subtraction, undo the initial Xs.
+    invert = _bitwise_not(accumulator)
+    body = _compose(carry + 1, *initialise, multiply, *copy,
+                    *invert, multiply, *invert, *initialise)
+    scratch = frozenset(accumulator + row + (carry,))
+    return replace(body, prepared=scratch, measured=scratch, discarded=scratch)
 
 
 def _multiply_add() -> Circuit:

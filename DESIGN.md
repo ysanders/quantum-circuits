@@ -29,8 +29,8 @@ The scope has three parts:
 
 Exact single-qubit Clifford+T algebra, circuits with CZ and subcircuit
 uses, boundary preparation and measurement, and the stream are implemented
-today, as are Cuccaro addition and the six-bit Horner step below; see
-[README.md](README.md). General polynomial evaluation remains planned.
+today, as are Cuccaro addition and the fixed-point Horner reference below;
+see [README.md](README.md). General polynomial evaluation remains planned.
 
 [Arithmetic example](#arithmetic-example) · [Circuit representation](#circuit-representation) ·
 [Subcircuits](#subcircuits) · [Stream](#stream) ·
@@ -67,6 +67,35 @@ Polynomial approximation, finite-precision arithmetic and rotation synthesis
 have separate approximation errors. The gate algebra describes the chosen
 circuit exactly, including phase; agreement with the requested function or
 rotation is approximate.
+
+**Full-product reference.** Each input is a decoded integer times its
+own power of two. Align the product and coefficient to the finer of
+their two grids. In those units, if one output unit is `2**d` with
+`d > 0`, add `2**(d-1)` and take the arithmetic right shift by `d`.
+This computes one nearest rounding with ties toward positive infinity
+for the full sum. For a finer output grid, append low zero bits instead.
+Check whether the rounded extreme corner products plus the coefficient
+fit before building the circuit: the two input registers vary
+independently, and a bilinear product attains its extrema at corners.
+
+The accumulator starts with the aligned coefficient and rounding bias.
+Schoolbook multiplication adds every shifted row without discarding any
+of its low bits. For signed inputs, sign-extend the masked multiplicand
+row and subtract the multiplier's sign row. The chosen width holds the
+exact biased sum for every input. Copy the rounded result's bit string,
+then subtract the same full product and remove the offset. This resets
+the accumulator, row and carry to zero. All operations compose exact
+NOT, CNOT and Toffoli, so every basis amplitude is exactly +1 and the
+discarded measurements cannot distinguish inputs. The error is at most
+half an output unit (zero when the output grid is fine enough); no
+overflow convention or Horner-chain precision policy is assumed.
+
+For accumulator width `W` and product shift `s` on the common grid,
+row `i` needs an adder of width `W-s-i`. If the multiplicand has `m`
+bits, writing and clearing that row takes `2*m` Toffolis; its adder takes
+`2*(W-s-i-1)` more. Each row runs twice, at seven T gates per Toffoli.
+The two `W`-bit registers (accumulator and row) and one carry require
+`2*W+1` work qubits. These are counts for this construction.
 
 **Implemented example: one Horner step.** Take six-bit integers `X = 32*x`,
 `Y = 32*y`, with `0 ≤ X ≤ 8` and `32 ≤ Y ≤ 40`. We want the nearest

@@ -25,9 +25,9 @@ computational basis.
 `quantum_circuits.stream` parses, checks and expands the stream: the text
 format that gives a circuit's operational semantics.
 
-The arithmetic module builds a Cuccaro adder and two versions of a
-six-bit fixed-point Horner step. The circuit API does not yet express classical feed-forward
-or synthesise rotations. The older circuit prototype
+The arithmetic module builds a Cuccaro adder, a full-product fixed-point
+Horner step, and two six-bit examples. The circuit API does not yet express
+classical feed-forward or synthesise rotations. The older circuit prototype
 remains in Git history.
 
 The package and its tests use only the Python standard library.
@@ -219,6 +219,37 @@ It includes the phases of the Clifford runs, not just `u.phase`.
 Its wires hold `a`, `b`, then one carry bit `c`. It replaces `b` with
 `(a + b + c) mod 2**n` and leaves `a` and `c` unchanged. All registers
 in this module list the least significant bit first.
+
+`fixed_point_horner_step(x, y, output, coefficient)` computes
+`coefficient + x*y` exactly before rounding once to the output grid. The
+formats independently set register width, fractional bits and whether
+the encoding is signed two's complement. Supply the coefficient as an
+`int` or `Fraction` with a power-of-two denominator. The circuit rounds
+to nearest, with ties toward positive infinity (also for negative values).
+
+Supply three registers in order `x, y, z`, with `z` initially zero. The
+circuit keeps both inputs, writes the result into `z`, and clears its work
+qubits before measuring and discarding them. On a nonzero `z` it XORs the
+result bit string into it. The constructor rejects an output format that
+cannot hold every rounded result over both full input formats. It does
+not wrap or saturate.
+
+```python
+from fractions import Fraction
+from quantum_circuits.arithmetic import FixedPoint, fixed_point_horner_step
+
+x = FixedPoint(2, 1)                 # unsigned, step 1/2
+y = FixedPoint(3, 2, signed=True)    # two's complement, step 1/4
+output = FixedPoint(5, 2, signed=True)
+step = fixed_point_horner_step(x, y, output, Fraction(-3, 16))
+assert step.input_wires == step.output_wires == tuple(range(10))
+assert step.t_count == 420
+assert len(step.prepared) == 15
+```
+
+For example, this maps `x = 3/2, y = -3/4` to `z = -5/4`. The exact
+value is `-21/16`; the output error is `1/16`. The example's counts
+describe this circuit, not a minimum or a hardware estimate.
 
 `horner_step()` computes one particular step: `z = 1 + x*y`, rounded
 to the nearest multiple of 1/32, rounding ties up. The caller supplies
