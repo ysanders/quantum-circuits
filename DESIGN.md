@@ -29,8 +29,8 @@ The scope has three parts:
 
 Exact single-qubit Clifford+T algebra, circuits with CZ and subcircuit
 uses, boundary preparation and measurement, and the stream are implemented
-today; see [README.md](README.md). Classical data operations and the
-constructors below are planned.
+today, as are Cuccaro addition and the six-bit Horner step below; see
+[README.md](README.md). General polynomial evaluation remains planned.
 
 [Arithmetic example](#arithmetic-example) · [Circuit representation](#circuit-representation) ·
 [Subcircuits](#subcircuits) · [Stream](#stream) ·
@@ -67,6 +67,31 @@ Polynomial approximation, finite-precision arithmetic and rotation synthesis
 have separate approximation errors. The gate algebra describes the chosen
 circuit exactly, including phase; agreement with the requested function or
 rotation is approximate.
+
+**Implemented example: one Horner step.** Take six-bit integers `X = 32*x`,
+`Y = 32*y`, with `0 ≤ X ≤ 8` and `32 ≤ Y ≤ 40`. We want the nearest
+six-bit encoding of `1 + x*y`, choosing the larger result at a tie:
+
+```text
+F = floor((1024 + X*Y + 16) / 32)
+```
+
+The circuit initializes a twelve-bit product register at `1024 + 16`.
+Schoolbook multiplication adds one shifted row per bit of `X`, using a
+twelve-bit Cuccaro adder. The largest sum on the promised domain is 1360,
+so bits 5 through 10 give `F` without overflow. Six CNOTs copy those bits
+into the zero output register. The multiplication is then undone and the
+offset removed. Each of the 25 work bits now measures zero, so discarding
+those outcomes reveals nothing about the input.
+
+This gives numerical error at most half an output unit, or 1/64. The
+circuit action for the chosen rounding is exact, including on superpositions:
+the reversible gates permute basis states with coefficient +1.
+Each row costs 12 Toffolis to write and clear its six partial products,
+plus 22 for the forward and return carry passes over eleven low bits.
+The six rows are evaluated twice. At seven T gates per Toffoli, that is
+`2 * 6 * (12 + 22) * 7 = 2856` T gates for this decomposition. No
+optimality or physical runtime is implied.
 
 ## Circuit representation
 
@@ -521,8 +546,8 @@ The remaining work on circuits closes the gaps between what
   outcomes, `XOR`, `AND`, `NOT` and `REPORT`. A measured result can already
   be discarded instead of returned.
 
-Rotation synthesis and coherent arithmetic constructors then supply the
-higher-level operations. General equivalence machinery, permutation
+Rotation synthesis and further arithmetic constructors would extend the
+current adder and fixed-point example. General equivalence machinery, permutation
 canonicalisation and adapters can follow as needed.
 
 ## To Do

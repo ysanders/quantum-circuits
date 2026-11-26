@@ -23,8 +23,9 @@ computational basis.
 `quantum_circuits.stream` parses, checks and expands the stream: the text
 format that gives a circuit's operational semantics.
 
-The circuit API does not yet express classical feed-forward. There is no
-rotation synthesiser or arithmetic API. The older circuit prototype
+The arithmetic module builds a Cuccaro adder and a six-bit fixed-point
+Horner step. The circuit API does not yet express classical feed-forward
+or synthesise rotations. The older circuit prototype
 remains in Git history.
 
 The package and its tests use only the Python standard library.
@@ -209,6 +210,32 @@ with at most one CLIF between T gates and exactly `u.t_count` T gates.
 A final PHASE record carries any scalar contributed by the decomposition.
 It includes the phases of the Clifford runs, not just `u.phase`.
 
+### Fixed-point arithmetic
+
+`cuccaro_adder(n)` adds two unsigned `n`-bit registers using the
+[ripple-carry adder of Cuccaro et al.](https://arxiv.org/abs/quant-ph/0410184).
+Its wires hold `a`, `b`, then one carry bit `c`. It replaces `b` with
+`(a + b + c) mod 2**n` and leaves `a` and `c` unchanged. All registers
+in this module list the least significant bit first.
+
+`horner_step()` computes one particular step: `z = 1 + x*y`, rounded
+to the nearest multiple of 1/32, rounding ties up. The caller supplies
+three six-bit registers `x, y, z` in that order, with five fractional bits.
+The promised ranges are `0 ≤ x ≤ 1/4`, `1 ≤ y ≤ 5/4`, and `z = 0`.
+This is not a general polynomial evaluator.
+
+```python
+from quantum_circuits.arithmetic import horner_step
+
+step = horner_step()
+assert step.input_wires == step.output_wires == tuple(range(18))
+assert step.t_count == 2856
+```
+
+The circuit restores all 25 work qubits to zero before measuring them
+and discarding the outcomes. The [arithmetic example in DESIGN.md](DESIGN.md#arithmetic-example)
+explains the rounding and the count.
+
 ### The stream
 
 `quantum_circuits.stream` reads, checks and expands the text format in
@@ -289,6 +316,10 @@ python3 -m pip install -e .
   preparation and measurement across uses, and non-expanding T counts.
   It checks two controlled-S decompositions against the same exact
   clean-scratch requirement for every data basis input.
+- All 81 promised Horner input pairs against an independent nearest-point
+  calculation, including all work bits before measurement. The test verifies
+  each elementary bit flip by its exact matrix (including phase), then follows
+  their actual wiring. It also checks modular addition for widths 1 to 4.
 - The lowering of every operator with at most three T gates, against
   independent exact matrices including phase, in `tests/test_lowering.py`.
 - The stream in `tests/test_stream.py`: text round trips, a digest computed
@@ -324,6 +355,7 @@ search.
 | `quantum_circuits/operators.py` | Exact Clifford+T values, their reduction, and their output as gates |
 | `quantum_circuits/_clifford_tables.py` | The generated finite tables |
 | `quantum_circuits/circuit.py` | Circuits of intersecting wires and their lowering to the stream |
+| `quantum_circuits/arithmetic.py`, `reversible.py` | Cuccaro addition, the six-bit Horner step and their reversible gates |
 | `quantum_circuits/stream.py` | Stream records, text, checker, digests and expansion |
 | `tools/generate_clifford_tables.py` | The exact, reproducible table generator |
 | `tests/test_clifford.py`, `tests/test_operators.py` | Tests of the algebra and the public interface |
