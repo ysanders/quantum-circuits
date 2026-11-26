@@ -6,6 +6,8 @@ Use it if you like it.
 
 ## What this is
 
+This is my library for writing testable reference implementations of quantum algorithms so I can check that different implementations of the same routine are correct and compare what they cost.
+
 A circuit can use other circuits as subcircuits. Reusing a subcircuit
 keeps one authored body, and consumers can inspect it without expanding
 its uses. [DESIGN.md](DESIGN.md) explains the model and its uses, including
