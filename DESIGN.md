@@ -186,8 +186,9 @@ Preparation and measurement are separate from the unitary `WireOp` algebra.
 The stream has separate ordered input and output boundaries, with
 quantum or classical ports. Preparation and measurement allow these
 boundaries to differ in size and type. In `Circuit`, inputs are quantum
-and every wire has an output port. The default output order is wire
-order. An explicit `output_order` is a permutation of the wire indices:
+and each wire either returns a result or ends by discarding its classical
+measurement bit. The default output order is ascending wire index among
+the results. An explicit `output_order` permutes just the surviving wires:
 its entry at position `i` names the wire returned at output port `i`.
 Changing that order changes the ordered result, not the states on the
 wires. This is how a caller can receive a QFT result in bit-reversed
@@ -228,9 +229,13 @@ A child that prepares a wire can only bind it to a caller wire marked
 bind it to a caller wire marked `measured` with no later vertex. The caller
 uses an identity segment before delegated preparation or after delegated
 measurement; there is no qubit on which that segment could otherwise act.
-The owner of the boundary operation emits it once. Every result remains
-an output; hiding a scratch wire and acting on a classical outcome are not
-yet supported by `Circuit`.
+A caller must mark discarded any wire whose bit the child discarded.
+It may also discard a bit returned by a child. The owner of each boundary
+operation emits it once. A scratch wire may now be prepared, measured
+and discarded entirely within one child; no name for it crosses the
+stream boundary. The authored use still binds that wire by index.
+Discard suppresses the outcome, not the effect of the measurement on
+entangled data. Acting on classical outcomes remains unimplemented.
 
 Subcircuits form a directed acyclic graph (DAG). A circuit points to
 already constructed subcircuits; it does not contain copies of their gate
@@ -513,8 +518,8 @@ The remaining work on circuits closes the gaps between what
 `Circuit` can express and what the stream can:
 
 - **Classical data and boundaries:** gates conditioned on measurement
-  outcomes, `XOR`, `AND` and `NOT`, `DISCARD` and `REPORT`; circuits
-  need not expose every wire at their output.
+  outcomes, `XOR`, `AND`, `NOT` and `REPORT`. A measured result can already
+  be discarded instead of returned.
 
 Rotation synthesis and coherent arithmetic constructors then supply the
 higher-level operations. General equivalence machinery, permutation

@@ -3,8 +3,8 @@
 Each wire is a sequence of segments. A segment runs between two of the
 wire's events, or between an event and an end of the wire, and carries the
 exact WireOp applied there. A wire starts at an input port or by preparing
-|0>, and ends at a quantum or classical output port. A subcircuit binds
-its wires in order to distinct wires of the caller.
+|0>, and ends at an output or by discarding its measurement result.
+A subcircuit binds its wires in order to distinct wires of the caller.
 
 The stream from to_stream gives a circuit's operational semantics
 (DESIGN.md, Stream).
@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from .clifford import Clif
 from .operators import I, WireOp
 from .stream import (
-    CLASSICAL, QUANTUM, CliffordGate, CZGate, Definition, End, Measure, Phase,
+    CLASSICAL, QUANTUM, CliffordGate, CZGate, Definition, Discard, End, Measure, Phase,
     Port, Prepare, Record, Request, Start, TGate, _digest, _rename_operation,
     check_stream,
 )
@@ -96,9 +96,9 @@ class Use:
     @property
     def output_wires(self) -> tuple[int, ...]:
         """The actual caller wires returned, in the child's output order."""
-        if self.circuit.output_order is None:
+        if self.circuit.output_order is None and not self.circuit.discarded:
             return self.wires
-        return tuple(self.wires[wire] for wire in self.circuit.output_order)
+        return tuple(self.wires[wire] for wire in self.circuit.output_wires)
 
 
 Vertex = Pair | Use
@@ -153,8 +153,9 @@ class Circuit:
     wire pairs (a, b) with a < b or Use values, in stored order (see
     _stored_order and DESIGN.md).
     Wires in prepared start by preparing |0>; the others start at input
-    ports, in wire order. Wires in measured end with a measurement; every
-    wire ends at an output port, quantum or classical. output_order[i]
+    ports, in wire order. Wires in measured end with a measurement. Mark
+    a measured wire discarded to end its classical result without
+    returning it. Each remaining wire is an output. output_order[i]
     is the wire returned at port i; the default is wire order. Changing
     output_order does not change the wires on which operations act.
     A use can prepare or measure a wire on the caller's boundary. The
@@ -167,6 +168,7 @@ class Circuit:
     prepared: frozenset[int] = frozenset()
     measured: frozenset[int] = frozenset()
     output_order: tuple[int, ...] | None = field(default=None, kw_only=True)
+    discarded: frozenset[int] = field(default=frozenset(), kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.segments) is not tuple:
@@ -180,13 +182,16 @@ class Circuit:
         wire_count = len(self.segments)
         _check_wire_set(self.prepared, wire_count, 'prepared')
         _check_wire_set(self.measured, wire_count, 'measured')
+        _check_wire_set(self.discarded, wire_count, 'discarded')
+        if not self.discarded <= self.measured:
+            raise ValueError('only measured wires can be discarded')
         if self.output_order is not None:
             order = self.output_order
             if type(order) is not tuple or any(type(wire) is not int for wire in order):
                 raise TypeError('output_order must be a tuple of wire indices')
-            if (len(order) != wire_count or len(set(order)) != wire_count
-                    or any(not 0 <= wire < wire_count for wire in order)):
-                raise ValueError('output_order must list every wire exactly once')
+            survivors = set(range(wire_count)) - self.discarded
+            if len(order) != len(survivors) or set(order) != survivors:
+                raise ValueError('output_order must list every surviving wire exactly once')
         if type(self.vertices) is not tuple:
             raise TypeError('vertices must be a tuple of CZ wire pairs or Use values')
 
@@ -227,6 +232,9 @@ class Circuit:
                     if not self.segments[wire][-1].is_identity:
                         raise ValueError(
                             f'wire {wire} needs an identity segment after measurement')
+                    if child_wire in vertex.circuit.discarded and wire not in self.discarded:
+                        raise ValueError(
+                            f'wire {wire} must be discarded if a subcircuit discards it')
                     measured_by_use.add(wire)
             for wire in wires:
                 events_per_wire[wire] += 1
@@ -259,7 +267,7 @@ class Circuit:
     def output_wires(self) -> tuple[int, ...]:
         """The wire returned at each output port, in port order."""
         if self.output_order is None:
-            return tuple(range(self.wire_count))
+            return tuple(w for w in range(self.wire_count) if w not in self.discarded)
         return self.output_order
 
     @property
@@ -294,14 +302,13 @@ class Circuit:
                 or len(set(names)) != self.wire_count):
             raise ValueError('names must be a tuple of distinct names, one per wire')
 
-        definitions: dict[int, Definition] = {}
+        for name in names:
+            Port(QUANTUM, name)  # validate even wires hidden by a subcircuit
+
+        bodies: dict[int, _LoweredBody] = {}
         for circuit in _bottom_up(self):
-            definitions[id(circuit)] = _definition(circuit, definitions)
-        root = definitions[id(self)]
-        by_digest = {definition.digest: definition for definition in definitions.values()}
-        output_names = names if self.output_order is None else tuple(
-            names[wire] for wire in self.output_order)
-        records = tuple(_stream_records(root, output_names, by_digest))
+            bodies[id(circuit)] = _definition(circuit, bodies)
+        records = tuple(_stream_records(self, names, bodies))
         check_stream(records)
         return records
 
@@ -328,7 +335,15 @@ def _bottom_up(root: Circuit) -> Iterator[Circuit]:
             yield circuit
 
 
-def _definition(circuit: Circuit, children: dict[int, Definition]) -> Definition:
+@dataclass(frozen=True, slots=True)
+class _LoweredBody:
+    definition: Definition
+    # Canonical names are consecutive integers written as strings.
+    # wires[i] is the authored wire given canonical name str(i).
+    wires: tuple[int, ...]
+
+
+def _definition(circuit: Circuit, children: dict[int, _LoweredBody]) -> _LoweredBody:
     """Lower one body with canonical local names and requests for its uses."""
     names = {wire: str(i) for i, wire in enumerate(circuit.input_wires)}
     inputs = tuple(Port(QUANTUM, name) for name in names.values())
@@ -356,7 +371,7 @@ def _definition(circuit: Circuit, children: dict[int, Definition]) -> Definition
     for vertex in circuit.vertices:
         if isinstance(vertex, Use):
             child = vertex.circuit
-            child_definition = children[id(child)]
+            child_definition = children[id(child)].definition
             # Segments precede the use in caller wire order. The binding has
             # its own order, which determines argument roles.
             for child_wire, wire in sorted(enumerate(vertex.wires), key=lambda pair: pair[1]):
@@ -371,10 +386,14 @@ def _definition(circuit: Circuit, children: dict[int, Definition]) -> Definition
             for wire, port in zip(vertex.output_wires, child_definition.outputs):
                 if wire not in names:
                     introduce(wire)
-                if port.kind == CLASSICAL:
-                    measured_by_use.add(wire)
                 results.append(Port(port.kind, names[wire]))
             body.append(Request(child_definition.digest, arguments, tuple(results)))
+            for child_wire in sorted(child.measured):
+                wire = vertex.wires[child_wire]
+                measured_by_use.add(wire)
+                if wire in circuit.discarded and child_wire not in child.discarded:
+                    # The child returned a classical bit; the caller ends it.
+                    body.append(Discard(names[wire]))
         else:
             first, second = vertex
             emit_segment(first)
@@ -385,47 +404,53 @@ def _definition(circuit: Circuit, children: dict[int, Definition]) -> Definition
             emit_segment(wire)
             if wire in circuit.measured:
                 body.append(Measure(names[wire]))
+                if wire in circuit.discarded:
+                    body.append(Discard(names[wire]))
     outputs = tuple(Port(CLASSICAL if wire in circuit.measured else QUANTUM, names[wire])
                     for wire in circuit.output_wires)
     if phase % 8:
         body.append(Phase(phase % 8))
-    return Definition(_digest(inputs, body, outputs), inputs, tuple(body), outputs)
+    definition = Definition(_digest(inputs, body, outputs), inputs, tuple(body), outputs)
+    return _LoweredBody(definition, tuple(names))
 
 
-def _stream_records(root: Definition, output_names: tuple[str, ...],
-                    definitions: dict[str, Definition]) -> Iterator[Record]:
-    """Emit a definition inline at its first use and thereafter by digest.
-
-    All Circuit wires appear at its output boundary. The caller's ordered
-    output binding therefore names every wire inside the first-use block,
-    including the inputs which continue through it.
-    """
-    def ports_in_caller(ports: tuple[Port, ...], binding: dict[str, str]) -> tuple[Port, ...]:
-        return tuple(Port(port.kind, binding[port.name]) for port in ports)
-
-    def bind_outputs(definition: Definition, outputs: tuple[str, ...]) -> dict[str, str]:
-        return {port.name: name for port, name in zip(definition.outputs, outputs)}
-
+def _stream_records(root: Circuit, root_names: tuple[str, ...],
+                    bodies: dict[int, _LoweredBody]) -> Iterator[Record]:
+    """Write first uses inline and later uses as requests, without recursion."""
     emitted: set[str] = set()
-    binding = bind_outputs(root, output_names)
-    yield Start(root.digest, ports_in_caller(root.inputs, binding))
-    stack = [(root, binding, iter(root.body))]
-    while stack:
-        current, binding, body = stack[-1]
-        record = next(body, None)
-        if record is None:
-            yield End(current.digest, ports_in_caller(current.outputs, binding))
-            emitted.add(current.digest)
-            stack.pop()
-        elif isinstance(record, Request):
-            arguments = ports_in_caller(record.inputs, binding)
-            results = ports_in_caller(record.outputs, binding)
-            if record.label in emitted:
-                yield Request(record.label, arguments, results)
+
+    def records(circuit: Circuit, names: tuple[str, ...]) -> Iterator[Record | tuple[Circuit, tuple[str, ...]]]:
+        lowered = bodies[id(circuit)]
+        definition = lowered.definition
+        # The output list cannot name a consumed input or a private scratch
+        # wire. Use the authored wire binding, which names both.
+        def rename(local: str) -> str:
+            return names[lowered.wires[int(local)]]
+
+        def ports(local: tuple[Port, ...]) -> tuple[Port, ...]:
+            return tuple(Port(p.kind, rename(p.name)) for p in local)
+
+        yield Start(definition.digest, ports(definition.inputs))
+        uses = (vertex for vertex in circuit.vertices if isinstance(vertex, Use))
+        for record in definition.body:
+            if isinstance(record, Request):
+                use = next(uses)  # one request for each use, in vertex order
+                if record.label in emitted:
+                    yield Request(record.label, ports(record.inputs), ports(record.outputs))
+                else:
+                    yield use.circuit, tuple(names[wire] for wire in use.wires)
             else:
-                child = definitions[record.label]
-                child_binding = bind_outputs(child, tuple(port.name for port in results))
-                yield Start(record.label, arguments)
-                stack.append((child, child_binding, iter(child.body)))
+                yield _rename_operation(record, rename)
+        yield End(definition.digest, ports(definition.outputs))
+        emitted.add(definition.digest)
+
+    stack = [records(root, root_names)]
+    while stack:
+        entry = next(stack[-1], None)
+        if entry is None:
+            stack.pop()
+        elif isinstance(entry, tuple):
+            # Suspend the caller and emit this child's first use.
+            stack.append(records(*entry))
         else:
-            yield _rename_operation(record, binding.__getitem__)
+            yield entry

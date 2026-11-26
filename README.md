@@ -146,7 +146,7 @@ assert reversed_cnot.t_count == 0
 ```
 
 `Circuit(..., output_order=(...))` specifies which wire each output port
-returns, in port order. The order must list every wire exactly once.
+returns, in port order. List every wire that is not discarded exactly once.
 It does not move states, change input order or add gates. This expresses
 the bit reversal at the end of a QFT when only the order of the returned
 wires matters.
@@ -164,15 +164,31 @@ The child declares its own output order. A caller can use the returned
 wire indices in either order without defining another child. That does
 not change the child's declared interface.
 
-`prepared` and `measured` are frozensets of wire indices. Input ports
-are the wires not in `prepared`, in wire order. Every wire ends at an
-output port in the chosen order, classical if measured. `input_wires`
-and `output_wires` give the indices; `inputs` and `outputs` give the
-port kinds. A use can prepare a caller's prepared
-wire at its first vertex or measure a caller's measured wire at its
-last vertex. The corresponding segment before preparation or after
-measurement must be `I`. Circuit outputs do not yet hide scratch
-wires or support classical feed-forward.
+Preparation starts a qubit; measurement ends it and leaves a classical bit
+at the same name. Mark a measured wire `discarded` to end the bit too:
+
+```python
+from quantum_circuits import Circuit, I
+
+# Wire 0 is data. Wire 1 is scratch that starts and finishes in |0>.
+scratch = frozenset({1})
+circuit = Circuit(((I,), (I,)), prepared=scratch,
+                  measured=scratch, discarded=scratch)
+assert circuit.input_wires == circuit.output_wires == (0,)
+```
+
+`prepared`, `measured` and `discarded` are frozensets of wire indices.
+The inputs are the wires not in `prepared`, in wire order. Of the wires
+returned, each measured wire returns its bit; the others return qubits.
+`input_wires` and `output_wires` give the indices; `inputs` and `outputs`
+give their kinds. Discard does not prove scratch was clean before measurement.
+
+If a child prepares a wire, the caller marks it prepared and leaves the
+preceding segment equal to `I`. If a child measures a wire, the caller
+marks it measured and leaves the following segment equal to `I`; no later
+vertex may use it. If the child discards the bit, the caller must mark it
+discarded as well. The caller may also discard a bit the child returned.
+Classical feed-forward is not yet supported by `Circuit`.
 
 `to_stream(names=None)` returns checked records. The names are given in
 wire-index order and default to `q0`, `q1` and so on. A definition is inline
