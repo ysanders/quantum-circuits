@@ -30,7 +30,9 @@ The scope has three parts:
 Exact single-qubit Clifford+T algebra, circuits with CZ and subcircuit
 uses, boundary preparation and measurement, and the stream are implemented
 today, as are Cuccaro addition and the fixed-point Horner reference below;
-see [README.md](README.md). General polynomial evaluation remains planned.
+see [README.md](README.md). Classical register sizing for exact Horner
+chains is implemented. A general polynomial circuit constructor remains
+planned.
 
 [Arithmetic example](#arithmetic-example) · [Circuit representation](#circuit-representation) ·
 [Subcircuits](#subcircuits) · [Stream](#stream) ·
@@ -96,6 +98,22 @@ bits, writing and clearing that row takes `2*m` Toffolis; its adder takes
 `2*(W-s-i-1)` more. Each row runs twice, at seven T gates per Toffoli.
 The two `W`-bit registers (accumulator and row) and one carry require
 `2*W+1` work qubits. These are counts for this construction.
+
+**Exact Horner register plan.** Size the value registers for the whole
+chain before building a circuit. For integer coefficients and an input
+with `p` fractional bits, stage `k` stores the partial polynomial on the
+`kp`-fractional-bit grid. Its next stored integer is
+`X * Y + a * 2**((k+1)*p)`, where `X` and `Y` are the decoded input and
+current accumulator integers, and `a` is the next coefficient. The
+planner checks the four endpoint products of the two full input formats
+and sizes the next format for the resulting integer interval. Using the
+same assumption as the standalone step makes the plan directly usable
+with it, but treating `X` and `Y` as independent can overestimate the
+width. For example, the actual range of `x*(1-x)` is tighter than the
+product of independent ranges for `x` and the intermediate accumulator.
+
+The resulting plan has no gates and does not prescribe scratch, register
+lifetimes, uncomputation, or an accuracy policy for approximate chains.
 
 **Implemented example: one Horner step.** Take six-bit integers `X = 32*x`,
 `Y = 32*y`, with `0 ≤ X ≤ 8` and `32 ≤ Y ≤ 40`. We want the nearest

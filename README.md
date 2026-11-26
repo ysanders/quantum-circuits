@@ -251,6 +251,28 @@ For example, this maps `x = 3/2, y = -3/4` to `z = -5/4`. The exact
 value is `-21/16`; the output error is `1/16`. The example's counts
 describe this circuit, not a minimum or a hardware estimate.
 
+Use `quantum_circuits.horner.plan_exact_horner` to size the value registers
+of an exact Horner chain before building any steps. Give it a
+`FixedPoint` input format and a tuple of integer coefficients from
+highest power to constant. The plan lists the initial constant and every
+subsequent stage in order, with its coefficient, format and bounds on the
+decoded integer stored at that scale.
+
+```python
+from quantum_circuits.arithmetic import FixedPoint
+from quantum_circuits.horner import plan_exact_horner
+
+plan = plan_exact_horner(FixedPoint(2, 2), (-1, 1, 0))  # x(1 - x)
+assert plan.output_format == FixedPoint(5, 4)
+assert tuple(s.format.width for s in plan.stages) == (1, 3, 5)
+```
+
+The plan uses the full ranges of both input formats at each step, so it
+works with the existing step without assuming a narrower input range.
+It need not use the fewest bits. It does not allocate scratch or decide
+when to uncompute each stage. Run `python3 -m examples.exact_horner` to
+see this example's plan and circuit count.
+
 `horner_step()` computes one particular step: `z = 1 + x*y`, rounded
 to the nearest multiple of 1/32, rounding ties up. The caller supplies
 three six-bit registers `x, y, z` in that order, with five fractional bits.
