@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 __all__ = [
@@ -778,8 +778,8 @@ class FlatCircuit:
 def expand(program: Program) -> FlatCircuit:
     """Replace every use by its definition's body: the stream's meaning.
 
-    The result holds every operation of the expanded circuit. It is the
-    reference meaning, not a traversal for large circuits.
+    An explicit stack tracks nested uses. The result stores every operation
+    in execution order, so repeated uses can produce a large flat circuit.
     """
     if not isinstance(program, Program):
         raise TypeError('expand takes the Program that check_stream returns')
@@ -787,10 +787,15 @@ def expand(program: Program) -> FlatCircuit:
     root = program.root
     fresh_numbers = itertools.count(len(root.inputs))
     operations: list[Record] = []
+    active_definitions: set[str] = set()
 
-    def inline(definition: Definition, binding: dict[str, str]) -> None:
-        # binding maps the definition's canonical names to flat names. Each
-        # call has its own binding, so each expansion gets fresh internal names.
+    def expand_body(
+        definition: Definition, binding: dict[str, str],
+    ) -> Iterator[tuple[Definition, dict[str, str]]]:
+        """Emit operations into the flat circuit, yielding each child use in order."""
+        if definition.digest in active_definitions:
+            raise StreamError('a definition cannot request an active definition')
+        active_definitions.add(definition.digest)
         for record in definition.body:
             if isinstance(record, Request):
                 child = definitions[record.label]
@@ -798,7 +803,9 @@ def expand(program: Program) -> FlatCircuit:
                     port.name: binding[argument.name]
                     for port, argument in zip(child.inputs, record.inputs)
                 }
-                inline(child, child_binding)
+                # Resume here after the child finishes. Its outputs can name
+                # wires that did not exist when the caller supplied the inputs.
+                yield child, child_binding
                 for port, result in zip(child.outputs, record.outputs):
                     binding[result.name] = child_binding[port.name]
             else:
@@ -806,8 +813,16 @@ def expand(program: Program) -> FlatCircuit:
                 if new_name is not None:
                     binding[new_name] = str(next(fresh_numbers))
                 operations.append(_rename_operation(record, binding.__getitem__))
+        active_definitions.remove(definition.digest)
 
     root_binding = {port.name: port.name for port in root.inputs}
-    inline(root, root_binding)
+    stack = [expand_body(root, root_binding)]
+    while stack:
+        use = next(stack[-1], None)
+        if use is None:
+            stack.pop()
+        else:
+            child, binding = use
+            stack.append(expand_body(child, binding))
     outputs = tuple(Port(port.kind, root_binding[port.name]) for port in root.outputs)
     return FlatCircuit(root.inputs, tuple(operations), outputs)

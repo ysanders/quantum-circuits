@@ -90,7 +90,7 @@ or classes according to which explains its calculations most clearly.
 
 ## Checks and generated data
 
-Use Python 3.10 or later and the standard library. Add a dependency only for
+Use Python 3.14 or later and the standard library. Add a dependency only for
 a concrete need.
 
 For code changes, run from the repository root:

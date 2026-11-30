@@ -144,7 +144,7 @@ def _check_wire_set(value: object, wire_count: int, role: str) -> None:
             raise ValueError(f'{role} contains {wire!r}, which is not a wire index')
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class Circuit:
     """A circuit of wires that meet at CZ vertices and subcircuit uses.
 
@@ -247,6 +247,44 @@ class Circuit:
                     f'segments, not {len(self.segments[wire])}')
         if _stored_order(wire_count, wire_keys) != tuple(range(len(self.vertices))):
             raise ValueError('vertices are not in stored order')
+
+    def _structural_key(self, child_values: dict[int, int]) -> tuple:
+        """Replace each child by its previously computed identifier or hash."""
+        vertices = []
+        for vertex in self.vertices:
+            if type(vertex) is Use and type(vertex.circuit) is Circuit:
+                vertices.append((Use, child_values[id(vertex.circuit)], vertex.wires))
+            else:
+                # CZ pairs are already local values. Subclasses can define
+                # additional fields and their own equality and hash methods.
+                vertices.append(vertex)
+        return (type(self), self.segments, tuple(vertices), self.prepared,
+                self.measured, self.output_order, self.discarded)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare authored structure, including the binding at every use."""
+        if self is other:
+            return True
+        if type(self) is not type(other):
+            return NotImplemented
+
+        # Both roots use the same table. Equal keys get the same integer,
+        # whether their bodies were shared or constructed independently.
+        identifiers: dict[tuple, int] = {}
+        by_object: dict[int, int] = {}
+        for root in (self, other):
+            for circuit in _bottom_up(root):
+                if id(circuit) not in by_object:
+                    key = circuit._structural_key(by_object)
+                    by_object[id(circuit)] = identifiers.setdefault(key, len(identifiers))
+        return by_object[id(self)] == by_object[id(other)]
+
+    def __hash__(self) -> int:
+        """Hash the same fields bottom-up, including repeated uses in order."""
+        hashes: dict[int, int] = {}
+        for circuit in _bottom_up(self):
+            hashes[id(circuit)] = hash(circuit._structural_key(hashes))
+        return hashes[id(self)]
 
     @property
     def wire_count(self) -> int:

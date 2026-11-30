@@ -8,43 +8,10 @@ from quantum_circuits.arithmetic import (
     cuccaro_adder, horner_step, hrs_horner_step, hrs_multiply_add,
 )
 from quantum_circuits.reversible import CNOT, NOT, TOFFOLI
-from quantum_circuits.stream import Discard, Measure, Prepare, Request, TGate, check_stream, expand
+from quantum_circuits.stream import Discard, Measure, Prepare, TGate, check_stream, expand
 from tests import exact_reference as exact
-from tests.test_subcircuits import exact_column
-
-
-def bit_flips(circuit):
-    """Read the actual checked circuit, stopping at exactly verified gates.
-
-    Every non-leaf operation must call a subcircuit. A phase record, a
-    reordered result, or any unknown primitive cannot silently pass as a
-    classical gate. The first wires of each certified leaf are the controls.
-    """
-    program = check_stream(circuit.to_stream())
-    definitions = {d.digest: d for d in program.definitions}
-    leaves = {check_stream(g.to_stream()).root.digest for g in (NOT, CNOT, TOFFOLI)}
-
-    def visit(definition, wires):
-        if definition.outputs != definition.inputs:
-            raise ValueError('expected wires returned in their original order')
-        if definition.digest in leaves:
-            yield sum(1 << wire for wire in wires[:-1]), 1 << wires[-1]
-            return
-        names = {port.name: wire for port, wire in zip(definition.inputs, wires)}
-        for call in definition.body:
-            if not isinstance(call, Request) or call.outputs != call.inputs:
-                raise ValueError('expected an unconditional call on unchanged wires')
-            arguments = tuple(names[p.name] for p in call.inputs)
-            yield from visit(definitions[call.label], arguments)
-
-    return tuple(visit(program.root, tuple(range(len(program.root.inputs)))))
-
-
-def apply_flips(gates, bits):
-    for controls, target in gates:
-        if bits & controls == controls:
-            bits ^= target
-    return bits
+from tests.reversible_reference import apply_flips, bit_flips
+from tests.stream_reference import exact_column
 
 
 class ArithmeticTests(unittest.TestCase):

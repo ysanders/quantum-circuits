@@ -193,6 +193,11 @@ vertex may use it. If the child discards the bit, the caller must mark it
 discarded as well. The caller may also discard a bit the child returned.
 Classical feed-forward is not yet supported by `Circuit`.
 
+Circuit equality compares the authored segments, vertices, wire bindings
+and boundary fields. A shared child and independently built equal copies
+compare alike. An explicit identity `output_order` is distinct from
+`None`. Equality and hashing work directly on the stored subcircuits.
+
 `to_stream(names=None)` returns checked records. The names are given in
 wire-index order and default to `q0`, `q1` and so on. A definition is inline
 at its first use; later uses refer to it by digest. Each definition
@@ -250,28 +255,6 @@ assert len(step.prepared) == 15
 For example, this maps `x = 3/2, y = -3/4` to `z = -5/4`. The exact
 value is `-21/16`; the output error is `1/16`. The example's counts
 describe this circuit, not a minimum or a hardware estimate.
-
-Use `quantum_circuits.horner.plan_exact_horner` to size the value registers
-of an exact Horner chain before building any steps. Give it a
-`FixedPoint` input format and a tuple of integer coefficients from
-highest power to constant. The plan lists the initial constant and every
-subsequent stage in order, with its coefficient, format and bounds on the
-decoded integer stored at that scale.
-
-```python
-from quantum_circuits.arithmetic import FixedPoint
-from quantum_circuits.horner import plan_exact_horner
-
-plan = plan_exact_horner(FixedPoint(2, 2), (-1, 1, 0))  # x(1 - x)
-assert plan.output_format == FixedPoint(5, 4)
-assert tuple(s.format.width for s in plan.stages) == (1, 3, 5)
-```
-
-The plan uses the full ranges of both input formats at each step, so it
-works with the existing step without assuming a narrower input range.
-It need not use the fewest bits. It does not allocate scratch or decide
-when to uncompute each stage. Run `python3 -m examples.exact_horner` to
-see this example's plan and circuit count.
 
 `horner_step()` computes one particular step: `z = 1 + x*y`, rounded
 to the nearest multiple of 1/32, rounding ties up. The caller supplies
@@ -366,7 +349,10 @@ assert format_stream(flat.operations).splitlines()[4:6] == ["PREP 2", "CZ 0 2"]
 
 ## Development
 
-Use Python 3.10 or later. Run these from the project root.
+Use Python 3.14 or later. From the project root, create and activate a
+virtual environment with your chosen interpreter (for example,
+`python3.14 -m venv .venv` and `source .venv/bin/activate` on Linux).
+With the environment active, run the development checks below.
 
 ```sh
 python3 -m examples.basic
@@ -382,6 +368,11 @@ For use from another project, optionally install in editable mode:
 python3 -m pip install -e .
 ```
 
+To check a source release, unpack its source archive into a fresh directory
+and run the development checks there. Compare the full test identifiers
+from verbose discovery with those from the checkout. Both runs should
+discover and pass the same cases.
+
 ### What the tests check
 
 - All 36,864 Clifford products against independent matrices, and
@@ -390,7 +381,8 @@ python3 -m pip install -e .
   minimal T counts against an exact matrix lower bound up to six T gates.
 - Words, phases, inverses, powers, H/S/T output, input validation, hashing
   and reduction of a long word without recursion.
-- Circuits in `tests/test_circuit.py`: the stored CZ order.
+- Circuits in `tests/test_circuit.py`: stored CZ order, structural equality
+  and hashing on deep chains and repeatedly shared bodies.
   `tests/test_subcircuits.py` tests ordered use bindings and returns, exact phase,
   preparation and measurement across uses, and non-expanding T counts.
   It checks two controlled-S decompositions against the same exact

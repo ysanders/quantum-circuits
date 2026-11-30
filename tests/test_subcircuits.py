@@ -10,48 +10,7 @@ from quantum_circuits.stream import (
     Request, StreamError, TGate, check_stream, expand, format_stream, parse_stream,
 )
 from tests import exact_reference as exact
-
-
-def exact_column(flat: FlatCircuit, basis: int) -> tuple[exact.Scalar, ...]:
-    """Apply a small unconditional unitary stream to one basis vector exactly.
-
-    The first port is the low bit in both the input and output ordering.
-    Keep every amplitude, not just the output label, so phase errors are visible.
-    """
-    bit_masks = {port.name: 1 << position for position, port in enumerate(flat.inputs)}
-    state = [exact.ZERO] * (1 << len(bit_masks))
-    state[basis] = exact.ONE
-    for record in flat.operations:
-        if isinstance(record, Phase):
-            phase = exact.PHASES[record.exponent]
-            state = [exact.multiply_scalars(phase, value) for value in state]
-        elif isinstance(record, CZGate) and record.condition is None:
-            both = bit_masks[record.first] | bit_masks[record.second]
-            for index in range(len(state)):
-                if index & both == both:
-                    state[index] = exact.negate_scalar(state[index])
-        elif isinstance(record, (CliffordGate, TGate)) and record.condition is None:
-            matrix = exact.FRAMES[record.frame] if isinstance(record, CliffordGate) else exact.T
-            a, b, c, d = matrix
-            mask = bit_masks[record.qubit]
-            for low in range(len(state)):
-                if not low & mask:
-                    high = low | mask
-                    x, y = state[low], state[high]
-                    state[low] = exact.add_scalars(
-                        exact.multiply_scalars(a, x), exact.multiply_scalars(b, y))
-                    state[high] = exact.add_scalars(
-                        exact.multiply_scalars(c, x), exact.multiply_scalars(d, y))
-        else:
-            raise ValueError('this exact reference needs an unconditional unitary stream')
-    if set(flat.outputs) != set(flat.inputs):
-        raise ValueError('this reference expects output wires to be the same set as the inputs')
-    result = [exact.ZERO] * len(state)
-    for index, amplitude in enumerate(state):
-        output_index = sum(1 << position for position, port in enumerate(flat.outputs)
-                           if index & bit_masks[port.name])
-        result[output_index] = amplitude
-    return tuple(result)
+from tests.stream_reference import exact_column
 
 
 class SubcircuitTests(unittest.TestCase):
@@ -274,12 +233,15 @@ class SubcircuitTests(unittest.TestCase):
             )
         self.assertEqual(counts[program.root.digest], 3 * 2**39)
 
-    def test_count_and_lowering_are_not_limited_by_python_recursion(self):
+    def test_deep_nesting_counts_lowers_and_expands_to_one_gate(self):
         circuit = Circuit(((T,),))
         for _ in range(1100):
             circuit = Circuit(((I, I),), (Use(circuit, (0,)),))
         self.assertEqual(circuit.t_count, 1)
-        self.assertEqual(len(check_stream(circuit.to_stream()).definitions), 1101)
+        program = check_stream(circuit.to_stream())
+        self.assertEqual(len(program.definitions), 1101)
+        ports = (Port('q', '0'),)
+        self.assertEqual(expand(program), FlatCircuit(ports, (TGate('0'),), ports))
 
 
 if __name__ == '__main__':

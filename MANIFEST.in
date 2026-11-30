@@ -1,0 +1,4 @@
+include AGENTS.md DESIGN.md INTENT.md
+recursive-include examples *.py
+recursive-include tests *.py
+include tools/generate_clifford_tables.py
